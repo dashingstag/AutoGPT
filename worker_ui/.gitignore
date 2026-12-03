@@ -1,0 +1,6 @@
+data/
+workspaces/
+.evidence/
+__pycache__/
+*.pyc
+.pytest_cache/

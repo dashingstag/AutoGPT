@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Worker Studio</title>
+<link rel="stylesheet" href="/static/style.css?v=recipe-ui-2">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚙️</text></svg>">
+</head>
+<body>
+<header id="topbar">
+  <div class="brand">
+    <span class="brand-mark">◈</span>
+    <span class="brand-name">Worker Studio</span>
+    <span class="brand-sub">local AutoGPT workers on Ollama</span>
+  </div>
+  <div id="ollama-pill" class="pill pill-unknown" title="Ollama connection status">
+    <span class="dot"></span><span id="ollama-text">connecting…</span>
+  </div>
+</header>
+
+<div id="app">
+  <aside id="sidebar">
+    <div class="sidebar-head">
+      <span>Studio</span>
+      <span class="sidebar-actions">
+        <button id="btn-new-crew" class="btn btn-primary btn-sm" title="Create a coordinated novel-writing crew">+ Crew</button>
+        <button id="btn-new-worker" class="btn btn-ghost btn-sm" title="Create a single worker">+ Worker</button>
+      </span>
+    </div>
+    <div id="worker-list"></div>
+    <div id="term-panel">
+      <div id="term-head">
+        <span>Terminal</span>
+        <span class="term-actions">
+          <button id="btn-term-clear" class="btn btn-ghost btn-xs" title="Clear terminal">clear</button>
+          <button id="btn-term-toggle" class="btn btn-ghost btn-xs" title="Collapse / expand">▾</button>
+        </span>
+      </div>
+      <div id="term-body"></div>
+    </div>
+  </aside>
+
+  <main id="main">
+    <div id="empty-state">
+      <div class="empty-icon">◈</div>
+      <h2>Set up a worker for any task</h2>
+      <p>Workers are autonomous agents powered by your local Ollama models.<br>
+         They work inside their own workspace folder — reading, writing and organizing files to get the task done.</p>
+      <button class="btn btn-primary" onclick="openWorkerModal()">Create your first worker</button>
+    </div>
+
+    <div id="worker-view" hidden>
+      <div class="worker-header">
+        <div class="wh-left">
+          <h2 id="wv-name"></h2>
+          <span id="wv-model" class="badge badge-model"></span>
+          <span id="wv-status" class="badge"></span>
+          <span id="wv-iteration" class="wh-iter"></span>
+        </div>
+        <div class="wh-actions">
+          <button id="btn-start" class="btn btn-success btn-sm">▶ Start</button>
+          <button id="btn-stop" class="btn btn-danger btn-sm" hidden>■ Stop</button>
+          <button id="btn-edit" class="btn btn-ghost btn-sm">Edit</button>
+          <button id="btn-clear" class="btn btn-ghost btn-sm" title="Clear the console log">Clear log</button>
+          <button id="btn-delete" class="btn btn-ghost btn-sm btn-danger-text" title="Delete worker (workspace files are kept)">Delete</button>
+        </div>
+      </div>
+      <div id="wv-task" class="worker-task" tabindex="0"></div>
+
+      <div class="worker-body">
+        <div id="console-wrap">
+          <div id="console"></div>
+          <div id="input-bar">
+            <div id="question-banner" hidden></div>
+            <div class="input-row">
+              <textarea id="input-text" rows="1" placeholder="Send guidance to the worker…"></textarea>
+              <button id="btn-send" class="btn btn-primary btn-sm">Send</button>
+            </div>
+          </div>
+        </div>
+        <div id="files-panel">
+          <div class="files-head">
+            <span>Workspace files</span>
+            <span class="files-actions">
+              <button id="btn-open-explorer" class="btn btn-ghost btn-xs" title="Open workspace folder in file manager">⇱ Open</button>
+              <button id="btn-refresh-files" class="btn btn-ghost btn-xs" title="Refresh">⟳</button>
+            </span>
+          </div>
+          <div id="files-ws-path" class="files-path"></div>
+          <div id="file-tree"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="crew-view" hidden>
+      <div class="worker-header">
+        <div class="wh-left">
+          <h2 id="cv-name"></h2>
+          <span class="badge badge-crew">crew</span>
+          <span id="cv-status" class="badge"></span>
+        </div>
+        <div class="wh-actions">
+          <button id="btn-crew-start" class="btn btn-success btn-sm">▶ Start crew</button>
+          <button id="btn-crew-stop" class="btn btn-danger btn-sm" hidden>■ Stop crew</button>
+          <button id="btn-crew-clear" class="btn btn-ghost btn-sm" title="Clear the orchestration log">Clear log</button>
+          <button id="btn-crew-delete" class="btn btn-ghost btn-sm btn-danger-text" title="Delete crew and worker configs (files are kept)">Delete</button>
+        </div>
+      </div>
+      <div id="crew-meta" class="crew-meta"></div>
+      <div class="crew-body">
+        <div id="crew-pipeline"></div>
+        <div id="crew-console-wrap">
+          <div class="crew-console-head">Orchestration log</div>
+          <div id="crew-console"></div>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<!-- Worker create/edit modal -->
+<div id="modal-overlay" hidden>
+  <div id="worker-modal">
+    <div class="modal-head">
+      <h3 id="modal-title">New worker</h3>
+      <button class="btn btn-ghost btn-sm" onclick="closeWorkerModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <label class="field">
+        <span class="field-label">Name</span>
+        <input id="f-name" type="text" placeholder="e.g. Research assistant">
+      </label>
+      <label class="field">
+        <span class="field-label">Backend</span>
+        <select id="f-backend">
+          <option value="ollama">Ollama — local model (free, private)</option>
+          <option value="devin">Devin CLI — cloud agent (uses account credits)</option>
+        </select>
+      </label>
+      <div id="devin-auth-warning" class="devin-warning" hidden>
+        ⚠ devin CLI is not logged in on this machine — run <code>devin auth login</code> in a terminal first.
+      </div>
+      <label class="field" id="row-ollama-model">
+        <span class="field-label">Model <span id="f-model-caps" class="field-hint"></span></span>
+        <select id="f-model"></select>
+      </label>
+      <div id="devin-fields" hidden>
+        <label class="field">
+          <span class="field-label">Devin model <span class="field-hint">(short name or pinned version — see <code>devin models list</code>)</span></span>
+          <input id="f-devin-model" type="text" value="swe" spellcheck="false">
+        </label>
+        <label class="field">
+          <span class="field-label">Permission mode <span class="field-hint">(workers can't answer prompts mid-run)</span></span>
+          <select id="f-devin-perms">
+            <option value="dangerous">bypass — fully autonomous, no jail (most capable)</option>
+            <option value="smart">smart — a fast model judges each action</option>
+            <option value="accept-edits">accept-edits — file edits only, shell fails closed</option>
+          </select>
+        </label>
+        <div class="devin-note">
+          Devin workers run the full Devin agent in the workspace: it brings its own shell, file and
+          web tools, and is <strong>not jailed</strong> to the workspace. Follow-up messages continue
+          the session (<code>--continue</code>).
+        </div>
+      </div>
+      <label class="field">
+        <span class="field-label">Task — what should this worker accomplish?</span>
+        <textarea id="f-task" rows="8" placeholder="e.g. Organize the notes in this workspace into a structured summary document…"></textarea>
+      </label>
+      <label class="field">
+        <span class="field-label">Workspace folder <span class="field-hint">(empty = auto-create under workspaces/)</span></span>
+        <div class="workspace-row">
+          <input id="f-workspace" type="text" placeholder="C:\path\to\folder (optional)">
+          <button type="button" id="btn-browse-ws" class="btn btn-sm">Open folder…</button>
+        </div>
+      </label>
+      <div id="ollama-tuning">
+        <div class="field-grid">
+          <label class="field">
+            <span class="field-label">Max iterations</span>
+            <input id="f-maxiter" type="number" min="1" max="500" value="40">
+          </label>
+          <label class="field">
+            <span class="field-label">Temperature</span>
+            <input id="f-temp" type="number" min="0" max="2" step="0.1" value="0.7">
+          </label>
+        </div>
+        <div class="toggles">
+          <label class="toggle"><input id="f-thinking" type="checkbox"><span>Enable thinking <small>(deeper reasoning, slower — qwen3-family only)</small></span></label>
+          <label class="toggle"><input id="f-shell" type="checkbox"><span>Shell commands <small>⚠ worker can run any command as your user</small></span></label>
+          <label class="toggle"><input id="f-web" type="checkbox"><span>Web access <small>fetch web pages</small></span></label>
+          <label class="toggle"><input id="f-ask" type="checkbox"><span>May ask you questions <small>pause and wait for your input when blocked</small></span></label>
+        </div>
+      </div>
+      <label class="field">
+        <span class="field-label">Extra instructions <span class="field-hint">(optional)</span></span>
+        <textarea id="f-extra" rows="2" placeholder="e.g. Prefer concise output. Always write files in Markdown."></textarea>
+      </label>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeWorkerModal()">Cancel</button>
+      <button id="btn-save-worker" class="btn btn-primary">Create worker</button>
+    </div>
+  </div>
+</div>
+
+<!-- Recipe crew creation modal -->
+<div id="crew-modal-overlay" hidden>
+  <div id="crew-modal">
+    <div class="modal-head">
+      <h3>New crew</h3>
+      <button class="btn btn-ghost btn-sm" onclick="closeCrewModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="crew-intro">
+        Choose a crew recipe. Story crews plan, draft, Council-review, revise and continuity-check fiction; setup crews initialize ambiguous workspaces; coding crews prove the same handoff pattern for implementation work.
+      </div>
+      <label class="field">
+        <span class="field-label">Crew recipe</span>
+        <select id="c-recipe" data-recipe-field="recipe"></select>
+      </label>
+      <div id="c-recipe-summary" class="recipe-summary"></div>
+      <label class="field">
+        <span class="field-label">Workspace folder</span>
+        <div class="workspace-row">
+          <input id="c-workspace" type="text" placeholder="C:\Workspace\Novel" data-recipe-field="workspace">
+          <button type="button" id="btn-browse-crew-ws" class="btn btn-sm">Open folder…</button>
+        </div>
+      </label>
+      <label class="field" id="c-target-row">
+        <span class="field-label">Target folder <span class="field-hint">(inside the workspace; blank uses project/work title)</span></span>
+        <input id="c-target-folder" type="text" placeholder="Story of Cycles/The Meridian Lens" data-recipe-field="target_folder">
+      </label>
+
+      <div id="c-story-fields" class="recipe-fieldset" data-recipe-kind="story">
+        <div class="field-grid">
+          <label class="field">
+            <span class="field-label">Chapter goal</span>
+            <input id="c-chapter-count" type="number" min="1" max="50" value="1" data-recipe-field="chapter_count">
+          </label>
+          <label class="field">
+            <span class="field-label">Council mode</span>
+            <select id="c-council-mode" data-recipe-field="council_mode">
+              <option value="compact">compact — five rotating Elders</option>
+              <option value="panel">panel — one synthesized Council reviewer</option>
+              <option value="full">full — all eleven Elders</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span class="field-label">Theme <span class="field-hint">(optional)</span></span>
+          <input id="c-theme" type="text" placeholder="e.g. hopeful xianxia progression fantasy" data-recipe-field="theme">
+        </label>
+        <label class="field">
+          <span class="field-label">Story thread / premise</span>
+          <textarea id="c-premise" rows="5" placeholder="Describe the protagonist, opposition, desired tone, required elements, ending preference, and anything the crew must respect…" data-recipe-field="story_thread"></textarea>
+        </label>
+        <label class="toggle">
+          <input id="c-include-setup" type="checkbox" data-recipe-field="include_setup">
+          <span>Initialize this workspace first with a Setup Crew <small>blank workspaces are initialized automatically</small></span>
+        </label>
+      </div>
+
+      <div id="c-setup-fields" class="recipe-fieldset" data-recipe-kind="setup" hidden>
+        <label class="field">
+          <span class="field-label">Ambiguous requirement</span>
+          <textarea id="c-requirement" rows="6" placeholder="Describe what you want in ordinary language. The setup crew will turn it into workspace scaffolding and a downstream handoff…" data-recipe-field="requirement"></textarea>
+        </label>
+      </div>
+
+      <div id="c-coding-fields" class="recipe-fieldset" data-recipe-kind="coding" hidden>
+        <label class="field">
+          <span class="field-label">Coding objective</span>
+          <textarea id="c-coding-objective" rows="5" placeholder="e.g. Add a parser for X and cover it with tests…" data-recipe-field="coding_objective"></textarea>
+        </label>
+        <label class="field">
+          <span class="field-label">Test command <span class="field-hint">(optional; enables shell verification)</span></span>
+          <input id="c-test-command" type="text" placeholder="pytest -q" data-recipe-field="test_command">
+        </label>
+        <label class="toggle">
+          <input id="c-coding-include-setup" type="checkbox" data-recipe-field="include_setup">
+          <span>Use a Setup Crew before coding <small>creates instructions and a handoff contract</small></span>
+        </label>
+      </div>
+
+      <details id="c-advanced">
+        <summary>Advanced story and model controls</summary>
+        <div class="advanced-body">
+          <div class="field-grid">
+            <label class="field">
+              <span class="field-label">Story project</span>
+              <input id="c-project" type="text" value="Story of Cycles">
+            </label>
+            <label class="field">
+              <span class="field-label">Work title</span>
+              <input id="c-work-title" type="text" placeholder="e.g. The Azure Peak Lens">
+            </label>
+          </div>
+          <div class="field-grid">
+            <label class="field">
+              <span class="field-label">Form</span>
+              <select id="c-form">
+                <option value="chapter">Novel chapter → Chapters/</option>
+                <option value="story">Short story → Stories/</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">First chapter</span>
+              <input id="c-number" type="number" min="1" max="999" value="1">
+            </label>
+          </div>
+          <label class="field">
+            <span class="field-label">Chapter / story title</span>
+            <input id="c-entry-title" type="text" placeholder="e.g. The Lens at the Azure Peak">
+          </label>
+          <div class="field-grid">
+            <label class="field">
+              <span class="field-label">Architect / default model</span>
+              <select id="c-model-architect" class="crew-model"></select>
+            </label>
+            <label class="field">
+              <span class="field-label">Writer model</span>
+              <select id="c-model-writer" class="crew-model"></select>
+            </label>
+          </div>
+          <div class="field-grid">
+            <label class="field">
+              <span class="field-label">Council models</span>
+              <select id="c-model-council" class="crew-model"></select>
+            </label>
+            <label class="field">
+              <span class="field-label">Editor model</span>
+              <select id="c-model-editor" class="crew-model"></select>
+            </label>
+          </div>
+          <div class="field-grid">
+            <label class="field">
+              <span class="field-label">Continuity model</span>
+              <select id="c-model-continuity" class="crew-model"></select>
+            </label>
+            <label class="field">
+              <span class="field-label">Draft minimum chars <span class="field-hint">lower for tests</span></span>
+              <input id="c-draft-min" type="number" min="300" max="100000" value="2500" step="100">
+            </label>
+            <label class="field">
+              <span class="field-label">Council target average</span>
+              <input id="c-target-score" type="number" min="1" max="100" value="90">
+            </label>
+          </div>
+        </div>
+      </details>
+
+      <label class="toggle">
+        <input id="c-overwrite" type="checkbox">
+        <span>Allow overwriting existing recipe files <small>shared registers and ledgers are merged, never blindly replaced</small></span>
+      </label>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeCrewModal()">Cancel</button>
+      <button id="btn-save-crew" class="btn btn-primary">Create crew</button>
+    </div>
+  </div>
+</div>
+
+<!-- Folder picker modal -->
+<div id="picker-overlay" hidden>
+  <div id="picker-modal">
+    <div class="modal-head">
+      <h3>Open workspace folder</h3>
+      <button class="btn btn-ghost btn-sm" onclick="closePicker()">✕</button>
+    </div>
+    <div class="picker-nav">
+      <button id="picker-up" class="btn btn-ghost btn-sm" title="Up one level">↑ Up</button>
+      <input id="picker-path" type="text" spellcheck="false">
+      <button id="picker-go" class="btn btn-sm">Go</button>
+    </div>
+    <div id="picker-error" hidden></div>
+    <div id="picker-entries"></div>
+    <div class="picker-newrow">
+      <input id="picker-newname" type="text" placeholder="new folder name…">
+      <button id="picker-mkdir" class="btn btn-sm">+ New folder</button>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closePicker()">Cancel</button>
+      <button id="picker-select" class="btn btn-primary">Open this folder</button>
+    </div>
+  </div>
+</div>
+
+<!-- File viewer modal -->
+<div id="file-overlay" hidden>
+  <div id="file-modal">
+    <div class="modal-head">
+      <h3 id="file-title"></h3>
+      <button class="btn btn-ghost btn-sm" onclick="closeFileViewer()">✕</button>
+    </div>
+    <pre id="file-content"></pre>
+  </div>
+</div>
+
+<div id="toast-wrap"></div>
+<script src="/static/app.js?v=recipe-ui-2"></script>
+</body>
+</html>
