@@ -24,6 +24,7 @@ from .novel_crew import (
     safe_part,
 )
 from .schemas import CrewConfig, CrewStep, Deliverable, WorkerConfig
+from .worldbuilding_crew import WorldbuildingCrewSpec, build_worldbuilding_crew
 
 
 class RecipeInputDefinition(BaseModel):
@@ -64,6 +65,8 @@ class RecipeCreateSpec(BaseModel):
     editor_model: str = ""
     continuity_model: str = ""
     max_parallel: int = Field(default=3, ge=1, le=10)
+    thinking: bool = False
+    thinking_level: str = ""
     overwrite: bool = False
     # Story compatibility/advanced fields.
     project: str = "Story of Cycles"
@@ -76,6 +79,9 @@ class RecipeCreateSpec(BaseModel):
     # Coding fields.
     coding_objective: str = ""
     test_command: str = ""
+    # Worldbuilding fields.
+    worldbuilding_objective: str = ""
+    run_graph_commands: bool = False
     # Extension point for imported manifests and future recipe-specific fields.
     inputs: dict[str, Any] = Field(default_factory=dict)
 
@@ -117,6 +123,19 @@ def builtin_recipes() -> list[RecipeDefinition]:
             ],
         ),
         RecipeDefinition(
+            id="worldbuilding",
+            name="Worldbuilding Crew",
+            kind="worldbuilding",
+            description="Develop a world bible with parallel domain specialists, then curate a knowledge graph from the canon.",
+            inputs=[
+                input_def("worldbuilding_objective", "Worldbuilding objective", "textarea", True, description="Scope, genre, required elements, constraints, and what the world must support."),
+                input_def("work_title", "World name", "text", False, description="Used for the target folder when no explicit target is supplied."),
+                input_def("target_folder", "Target world folder", "folder", False, "Worldbuilding/New World"),
+                input_def("theme", "Theme", "text", False),
+                input_def("run_graph_commands", "Run ontology build and validation", "boolean", False, False, description="Allows the final QA worker to use shell commands when standard Knowledge Base tools exist."),
+            ],
+        ),
+        RecipeDefinition(
             id="setup",
             name="Setup Crew",
             kind="setup",
@@ -150,7 +169,7 @@ def _read_manifest(path: Path) -> RecipeDefinition | None:
     if not isinstance(data, dict):
         return None
     kind = str(data.get("kind") or data.get("recipe") or "").strip().lower()
-    if kind not in {"story", "setup", "coding"}:
+    if kind not in {"story", "setup", "coding", "worldbuilding"}:
         return None
     recipe_id = str(data.get("id") or kind).strip() or kind
     inputs = []
@@ -617,6 +636,7 @@ def build_story_recipe(spec: RecipeCreateSpec) -> tuple[CrewConfig, dict[str, Wo
         max_parallel=spec.max_parallel,
         council_mode=council_mode,
         council_members=[str(item) for item in members],
+        thinking=spec.thinking,
         overwrite=spec.overwrite,
     )
     crew, workers, protected = build_novel_crew(novel_spec)
@@ -659,6 +679,36 @@ def build_story_recipe(spec: RecipeCreateSpec) -> tuple[CrewConfig, dict[str, Wo
         }
     )
     return crew, workers, all_protected
+
+
+def boolish(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def build_worldbuilding_recipe(spec: RecipeCreateSpec) -> tuple[CrewConfig, dict[str, WorkerConfig], list[str]]:
+    objective = (spec.worldbuilding_objective or spec.requirement or spec.story_thread).strip()
+    if not objective:
+        raise ValueError("worldbuilding objective is required")
+    world_spec = WorldbuildingCrewSpec(
+        workspace=str(Path(spec.workspace).resolve()),
+        target_folder=spec.target_folder,
+        world_title=spec.work_title,
+        objective=objective,
+        theme=spec.theme,
+        default_model=spec.model,
+        architect_model=spec.architect_model or spec.model,
+        specialist_model=spec.writer_model or spec.model,
+        council_model=spec.council_model or spec.model,
+        editor_model=spec.editor_model or spec.model,
+        graph_model=spec.continuity_model or spec.model,
+        max_parallel=spec.max_parallel,
+        run_graph_commands=spec.run_graph_commands or boolish(spec.inputs.get("run_graph_commands")),
+    )
+    return build_worldbuilding_crew(world_spec)
 
 
 def build_setup_recipe(spec: RecipeCreateSpec) -> tuple[CrewConfig, dict[str, WorkerConfig], list[str]]:
@@ -864,7 +914,7 @@ def apply_manifest_defaults(spec: RecipeCreateSpec) -> RecipeCreateSpec:
     config = manifest.get("config") if isinstance(manifest.get("config"), dict) else manifest
     merged = dict(spec.inputs)
     merged.setdefault("kind", manifest.get("kind") or spec.recipe)
-    for key in ("council_mode", "council_members", "pipeline"):
+    for key in ("council_mode", "council_members", "pipeline", "run_graph_commands"):
         if key in config and key not in merged:
             merged[key] = config[key]
     data = spec.model_dump()
@@ -878,9 +928,22 @@ def build_recipe(spec: RecipeCreateSpec) -> tuple[CrewConfig, dict[str, WorkerCo
     spec = apply_manifest_defaults(spec)
     kind = str(spec.inputs.get("kind") or spec.recipe).lower()
     if kind == "story" or spec.recipe == "story":
-        return build_story_recipe(spec)
-    if kind == "setup" or spec.recipe == "setup":
-        return build_setup_recipe(spec)
-    if kind == "coding" or spec.recipe == "coding":
-        return build_coding_recipe(spec)
-    raise ValueError(f"unknown crew recipe: {spec.recipe}")
+        crew, workers, protected = build_story_recipe(spec)
+    elif kind == "setup" or spec.recipe == "setup":
+        crew, workers, protected = build_setup_recipe(spec)
+    elif kind == "coding" or spec.recipe == "coding":
+        crew, workers, protected = build_coding_recipe(spec)
+    elif kind == "worldbuilding" or spec.recipe == "worldbuilding":
+        crew, workers, protected = build_worldbuilding_recipe(spec)
+    else:
+        raise ValueError(f"unknown crew recipe: {spec.recipe}")
+    if spec.thinking:
+        for worker in workers.values():
+            worker.thinking = True
+    if spec.thinking_level.strip():
+        for worker in workers.values():
+            worker.thinking_level = spec.thinking_level.strip().lower()
+    crew.metadata["thinking"] = spec.thinking
+    if spec.thinking_level.strip():
+        crew.metadata["thinking_level"] = spec.thinking_level.strip().lower()
+    return crew, workers, protected

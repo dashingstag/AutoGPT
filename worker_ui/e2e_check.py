@@ -1,7 +1,7 @@
 """End-to-end verification: create a real worker on a real Ollama model,
 run it against the live server, and check it produces the expected files.
 
-Usage: python e2e_check.py [model]   (default qwen3:8b)
+Usage: python e2e_check.py [model]   (default mimo-v2.6:9b)
 Exit code 0 = pass, 1 = fail.
 """
 
@@ -12,7 +12,7 @@ import time
 import httpx
 
 BASE = "http://127.0.0.1:8788"
-MODEL = sys.argv[1] if len(sys.argv) > 1 else "qwen3:8b"
+MODEL = sys.argv[1] if len(sys.argv) > 1 else "mimo-v2.6:9b"
 TIMEOUT = 420
 
 TASK = (

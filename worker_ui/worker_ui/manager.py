@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
 import time
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from .devin_worker import DevinWorker, find_devin_cli
 from .ollama import OllamaClient
 from .permissions import WorkspaceJail
 from .scoring import write_scorecard
+from .series import SeriesConfig, build_series_crew, decide_next_action, inspect_state
 from .schemas import (
     Backend,
     CrewConfig,
@@ -22,6 +24,7 @@ from .schemas import (
     Event,
     WorkerConfig,
     WorkerInfo,
+    WorkerRunState,
     WorkerStatus,
 )
 from .store import Store
@@ -40,9 +43,11 @@ class Manager:
         self.workspaces_root.mkdir(parents=True, exist_ok=True)
         self._workers: dict[str, Worker] = {}
         self._crew_tasks: dict[str, asyncio.Task] = {}
+        self._series_tasks: dict[str, asyncio.Task] = {}
         self._subscribers: set[asyncio.Queue] = set()
         self._caps_cache: dict[str, list[str]] = {}
         self._caps_cached_at = 0.0
+        self._persona_cache: dict[str, dict] = {}
 
     # ------------------------------------------------------------ events
     def subscribe(self) -> asyncio.Queue:
@@ -53,7 +58,54 @@ class Manager:
     def unsubscribe(self, q: asyncio.Queue) -> None:
         self._subscribers.discard(q)
 
+    def _track_run_state(self, ev: Event) -> None:
+        if not ev.worker_id or ev.worker_id.startswith("crew_"):
+            return
+        if self.store.get_config(ev.worker_id) is None:
+            return
+        state = self.store.get_run_state(ev.worker_id) or WorkerRunState(worker_id=ev.worker_id)
+        terminal = {
+            WorkerStatus.DONE,
+            WorkerStatus.ERROR,
+            WorkerStatus.STOPPED,
+            WorkerStatus.INTERRUPTED,
+        }
+        changed = False
+        if ev.kind == "status":
+            try:
+                status = WorkerStatus(ev.status)
+            except ValueError:
+                return
+            if status == WorkerStatus.RUNNING and state.status not in (
+                WorkerStatus.RUNNING,
+                WorkerStatus.WAITING_INPUT,
+            ):
+                state.started_at = ev.ts
+                state.ended_at = None
+                state.result_summary = ""
+                state.error = ""
+                state.pending_question = ""
+            state.status = status
+            state.iteration = ev.iteration
+            state.error = ev.text if status == WorkerStatus.ERROR else state.error
+            if status in terminal:
+                state.ended_at = ev.ts
+            changed = True
+        elif ev.kind == "done":
+            state.result_summary = ev.text
+            changed = True
+        elif ev.kind == "question":
+            state.pending_question = ev.text
+            changed = True
+        elif ev.kind == "answer":
+            state.pending_question = ""
+            changed = True
+        if changed:
+            state.updated_at = ev.ts
+            self.store.upsert_run_state(state)
+
     async def emit(self, ev: Event) -> None:
+        self._track_run_state(ev)
         self.store.append_event(ev)
         dead = []
         for q in self._subscribers:
@@ -79,6 +131,40 @@ class Manager:
                 pass
         return self._caps_cache
 
+    async def model_show(self, model: str) -> dict:
+        """Return Ollama /api/show data for a model, cached per model for 60 s.
+
+        Custom models (story-*, ia-*) carry creator personas in their Modelfile
+        SYSTEM. Ollama discards them when the request contains its own system
+        message — which the harness always sends — so the persona is merged into
+        the harness system prompt instead of being silently dropped. The same
+        show payload carries the model's supported thinking values.
+        """
+        if time.time() - self._caps_cached_at <= 60 and model in self._persona_cache:
+            return self._persona_cache[model]
+        data: dict = {}
+        try:
+            fetched = await self.ollama.show_model(model)
+            if isinstance(fetched, dict):
+                data = fetched
+        except Exception:
+            data = {}
+        self._persona_cache[model] = data
+        return data
+
+    async def model_persona(self, model: str) -> str:
+        data = await self.model_show(model)
+        return str(data.get("system") or "").strip()
+
+    async def model_thinking_values(self, model: str) -> list:
+        data = await self.model_show(model)
+        thinking = data.get("thinking")
+        if isinstance(thinking, dict):
+            values = thinking.get("values")
+            if isinstance(values, list):
+                return values
+        return []
+
     # ------------------------------------------------------------ crud
     def list_workers(self) -> list[WorkerInfo]:
         return [self.info_for(c.id) for c in self.store.list_configs()]
@@ -89,7 +175,19 @@ class Manager:
             return None
         rt = self._workers.get(worker_id)
         if rt is None:
-            return WorkerInfo(config=cfg, status=WorkerStatus.IDLE)
+            state = self.store.get_run_state(worker_id)
+            if state is None:
+                return WorkerInfo(config=cfg, status=WorkerStatus.IDLE)
+            return WorkerInfo(
+                config=cfg,
+                status=state.status,
+                iteration=state.iteration,
+                started_at=state.started_at,
+                ended_at=state.ended_at,
+                result_summary=state.result_summary,
+                error=state.error,
+                pending_question=state.pending_question,
+            )
         return WorkerInfo(
             config=cfg,
             status=rt.status,
@@ -193,8 +291,18 @@ class Manager:
                 await rt.start()
             return self.info_for(worker_id)
         caps = (await self.model_capabilities()).get(cfg.model, [])
+        persona = await self.model_persona(cfg.model)
+        thinking_values = await self.model_thinking_values(cfg.model)
         if rt is None or not active:
-            rt = Worker(cfg, self.ollama, self.emit, ws, model_capabilities=caps)
+            rt = Worker(
+                cfg,
+                self.ollama,
+                self.emit,
+                ws,
+                model_capabilities=caps,
+                model_system=persona,
+                thinking_values=thinking_values,
+            )
             self._workers[worker_id] = rt
         await rt.start()
         return self.info_for(worker_id)
@@ -342,6 +450,8 @@ class Manager:
                     worker_name=worker_info.config.name,
                     status=worker_info.status,
                     iteration=worker_info.iteration,
+                    started_at=worker_info.started_at,
+                    ended_at=worker_info.ended_at,
                     error=worker_info.error,
                     result_summary=worker_info.result_summary,
                     deliverables=worker_info.config.deliverables,
@@ -368,7 +478,7 @@ class Manager:
             )
         )
 
-    async def start_crew(self, crew_id: str) -> CrewInfo | None:
+    async def start_crew(self, crew_id: str, restart: bool = False) -> CrewInfo | None:
         crew = self.store.get_crew(crew_id)
         if crew is None:
             return None
@@ -392,8 +502,9 @@ class Manager:
         crew.updated_at = time.time()
         self.store.upsert_crew(crew)
         await self.emit_crew(crew_id, "status", status=CrewStatus.RUNNING.value)
-        await self.emit_crew(crew_id, "info", f"Crew '{crew.name}' started")
-        self._crew_tasks[crew_id] = asyncio.create_task(self._run_crew(crew_id))
+        mode = "restarted from scratch" if restart else "started"
+        await self.emit_crew(crew_id, "info", f"Crew '{crew.name}' {mode}")
+        self._crew_tasks[crew_id] = asyncio.create_task(self._run_crew(crew_id, restart=restart))
         return self.info_for_crew(crew_id)
 
     async def _wait_worker_terminal(self, worker_id: str) -> WorkerInfo:
@@ -411,7 +522,7 @@ class Manager:
                 return info
             await asyncio.sleep(0.4)
 
-    async def _run_crew(self, crew_id: str) -> None:
+    async def _run_crew(self, crew_id: str, restart: bool = False) -> None:
         crew = self.store.get_crew(crew_id)
         if crew is None:
             return
@@ -434,6 +545,20 @@ class Manager:
                 message = "worker configuration is missing"
                 await self.emit_crew(crew_id, "error", f"✕ {step.name}: {message}")
                 return False, message
+            if not restart:
+                prior = self.info_for(step.worker_id)
+                if prior is not None and prior.status == WorkerStatus.DONE:
+                    ws = self.workspace_for(cfg)
+                    problems = validate_deliverables(WorkspaceJail(ws), cfg.deliverables)
+                    if not problems:
+                        summary = prior.result_summary or "step already complete"
+                        await self.emit_crew(crew_id, "info", f"↷ {step.name}: reusing completed result — {summary}")
+                        return True, summary
+                    await self.emit_crew(
+                        crew_id,
+                        "info",
+                        f"↻ {step.name}: previous result no longer validates — rerunning",
+                    )
             if semaphore is not None:
                 await semaphore.acquire()
             try:
@@ -495,7 +620,7 @@ class Manager:
                 self.store.upsert_crew(fresh)
                 await self.emit_crew(crew_id, "status", status=CrewStatus.DONE.value)
                 await self.emit_crew(crew_id, "done", "Crew completed all coordinated steps")
-                if fresh.metadata.get("template") == "novel_series":
+                if fresh.metadata.get("write_scorecard") or fresh.metadata.get("template") == "novel_series":
                     try:
                         target = int(fresh.metadata.get("target_score", 90))
                         report = write_scorecard(Path(fresh.workspace), target)
@@ -512,6 +637,9 @@ class Manager:
                             "error",
                             f"Could not write Council scorecard: {type(score_error).__name__}: {score_error}",
                         )
+                kb_root = str(fresh.metadata.get("kb_rebuild_root") or "").strip()
+                if kb_root:
+                    await self._kb_rebuild_after_crew(crew_id, kb_root)
         except asyncio.CancelledError:
             for step in crew.steps:
                 if not step.worker_id:
@@ -572,8 +700,307 @@ class Manager:
         self.store.delete_events(crew_event_id(crew_id))
         return True
 
+
+    async def _kb_rebuild_after_crew(self, crew_id: str, kb_root: str) -> None:
+        """Run the knowledge-base build/validation scripts directly.
+
+        Story workers never get shell access for graph maintenance — the
+        harness itself runs the two deterministic scripts once the curation
+        crew completes, so the ontology and visualiser data always reflect
+        the curated markdown without exposing a shell to the model.
+        """
+        root = Path(kb_root)
+        build = root / "Knowledge Base" / "Tools" / "build_ontology.py"
+        validate = root / "Knowledge Base" / "Tools" / "validate_ontology.py"
+        if not build.exists():
+            await self.emit_crew(crew_id, "info", "knowledge graph: build script not found — skipping rebuild")
+            return
+        await self.emit_crew(crew_id, "info", "knowledge graph: rebuilding ontology…")
+        for script, label in ((build, "build"), (validate, "validate")):
+            if not script.exists():
+                continue
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    str(script),
+                    cwd=str(script.parent.parent),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                try:
+                    out, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await self.emit_crew(crew_id, "error", f"knowledge graph {label}: timed out after 120s")
+                    continue
+                text_out = (out or b"").decode("utf-8", errors="replace").strip()
+                tail = "\n".join(text_out.splitlines()[-6:]) if text_out else "(no output)"
+                ok = proc.returncode == 0
+                await self.emit_crew(
+                    crew_id,
+                    "info" if ok else "error",
+                    f"knowledge graph {label} {'completed' if ok else f'failed (exit {proc.returncode})'}:\n{tail}",
+                )
+            except Exception as e:
+                await self.emit_crew(
+                    crew_id,
+                    "error",
+                    f"knowledge graph {label} could not run: {type(e).__name__}: {e}",
+                )
+
+    # ------------------------------------------------------------ series autopilot
+    def list_series(self) -> list[SeriesConfig]:
+        return self.store.list_series()
+
+    def get_series(self, series_id: str) -> SeriesConfig | None:
+        cfg = self.store.get_series(series_id)
+        if cfg is not None and series_id in self._series_tasks:
+            task = self._series_tasks[series_id]
+            if task.done() and cfg.status == "running":
+                cfg.status = "paused"
+                cfg.error = "driver task ended unexpectedly"
+                self.store.upsert_series(cfg)
+        return cfg
+
+    async def create_series(self, cfg: SeriesConfig) -> SeriesConfig:
+        if not cfg.workspace.strip():
+            raise ValueError("workspace is required")
+        root = Path(cfg.workspace)
+        if not root.exists() or not root.is_dir():
+            raise ValueError(f"workspace folder does not exist: {cfg.workspace}")
+        work_abs = cfg.work_abs()
+        if not work_abs.exists() or not work_abs.is_dir():
+            raise ValueError(f"work folder does not exist: {work_abs}")
+        if not (cfg.default_model.strip() or cfg.architect_model.strip() or cfg.writer_model.strip()):
+            raise ValueError("at least a default model or per-role models are required")
+        if not cfg.name.strip():
+            cfg.name = f"{cfg.work_title} — series autopilot"
+        cfg.updated_at = time.time()
+        self.store.upsert_series(cfg)
+        return cfg
+
+    async def delete_series(self, series_id: str) -> bool:
+        cfg = self.store.get_series(series_id)
+        if cfg is None:
+            return False
+        if cfg.status == "running":
+            raise ValueError("cannot delete a running series — stop it first")
+        self.store.delete_series(series_id)
+        return True
+
+    async def start_series(self, series_id: str) -> SeriesConfig | None:
+        cfg = self.store.get_series(series_id)
+        if cfg is None:
+            return None
+        task = self._series_tasks.get(series_id)
+        if task is not None and not task.done():
+            return cfg
+        cfg.status = "running"
+        cfg.error = ""
+        cfg.stop_mode = ""
+        cfg.consecutive_failures = 0
+        cfg.record("info", "series driver started")
+        self.store.upsert_series(cfg)
+        self._series_tasks[series_id] = asyncio.create_task(self._run_series(series_id))
+        return cfg
+
+    async def stop_series(self, series_id: str, mode: str = "graceful") -> SeriesConfig | None:
+        cfg = self.store.get_series(series_id)
+        if cfg is None:
+            return None
+        if mode not in ("graceful", "immediate"):
+            raise ValueError("stop mode must be graceful or immediate")
+        task = self._series_tasks.get(series_id)
+        active = task is not None and not task.done()
+        cfg.stop_mode = mode
+        cfg.record("info", f"stop requested ({mode})")
+        if not active or cfg.status != "running":
+            cfg.status = "stopped"
+            cfg.stop_mode = ""
+        elif mode == "immediate" and cfg.current_crew_id:
+            await self.stop_crew(cfg.current_crew_id)
+        self.store.upsert_series(cfg)
+        return cfg
+
+    async def resume_series(self) -> int:
+        """Restart drivers for series left running when the server last stopped."""
+        resumed = 0
+        for cfg in self.store.list_series():
+            if cfg.status in ("running", "interrupted"):
+                cfg.status = "running"
+                cfg.error = ""
+                cfg.stop_mode = ""
+                cfg.record("info", "series driver resumed after server restart")
+                self.store.upsert_series(cfg)
+                self._series_tasks[cfg.id] = asyncio.create_task(self._run_series(cfg.id))
+                resumed += 1
+        return resumed
+
+    async def _wait_crew_terminal(self, crew_id: str, series_id: str) -> str:
+        """Await a crew's terminal status, honoring immediate series stops."""
+        while True:
+            info = self.info_for_crew(crew_id)
+            if info is None:
+                return "deleted"  # crew removed underneath the driver — treat as terminal
+            if info.status in (
+                CrewStatus.DONE,
+                CrewStatus.ERROR,
+                CrewStatus.STOPPED,
+                CrewStatus.INTERRUPTED,
+            ):
+                return info.status.value
+            cfg = self.store.get_series(series_id)
+            if cfg is not None and cfg.stop_mode == "immediate":
+                await self.stop_crew(crew_id)
+            await asyncio.sleep(2.0)
+
+    async def _run_series(self, series_id: str) -> None:
+        try:
+            while True:
+                cfg = self.store.get_series(series_id)
+                if cfg is None:
+                    return
+                if cfg.status in ("paused", "stopped", "finished"):
+                    # terminal driver states — pause/stop must actually halt the
+                    # spawn loop, otherwise the driver keeps creating crews
+                    return
+                if cfg.stop_mode:
+                    cfg.status = "stopped"
+                    cfg.current_crew_id = ""
+                    cfg.record("info", f"series stopped ({cfg.stop_mode})")
+                    cfg.stop_mode = ""
+                    self.store.upsert_series(cfg)
+                    return
+
+                # finish any in-flight crew first (e.g. after a server restart)
+                if cfg.current_crew_id:
+                    pending = self.store.get_crew(cfg.current_crew_id)
+                    if pending is not None and pending.status in (CrewStatus.RUNNING, CrewStatus.INTERRUPTED):
+                        crew_id = pending.id
+                        if pending.status == CrewStatus.INTERRUPTED:
+                            cfg.record("info", f"resuming interrupted crew '{pending.name}' — completed steps are reused")
+                            self.store.upsert_series(cfg)
+                            try:
+                                await self.start_crew(crew_id, restart=False)
+                            except ValueError as e:
+                                cfg.record("error", f"could not resume crew: {e}")
+                                cfg.current_crew_id = ""
+                                self.store.upsert_series(cfg)
+                                continue
+                        status = await self._wait_crew_terminal(crew_id, series_id)
+                        self._after_crew(series_id, crew_id, status)
+                        continue
+                    cfg.current_crew_id = ""
+                    self.store.upsert_series(cfg)
+
+                state = inspect_state(cfg)
+                action = decide_next_action(cfg, state)
+                if action is None:
+                    cfg.status = "finished"
+                    cfg.record("done", f"target chapter {cfg.target_chapter} reached and no chapter below {cfg.target_score}/100 — series complete")
+                    self.store.upsert_series(cfg)
+                    return
+
+                cfg.record("action", f"{action['type']}: {action['reason']}")
+                self.store.upsert_series(cfg)
+                try:
+                    crew, workers, description = build_series_crew(cfg, action, self.store)
+                except Exception as e:
+                    cfg.consecutive_failures += 1
+                    cfg.record("error", f"could not build crew for {action['type']}: {type(e).__name__}: {e}")
+                    if cfg.consecutive_failures >= 3:
+                        cfg.status = "paused"
+                        cfg.error = "paused after 3 consecutive build failures"
+                        self.store.upsert_series(cfg)
+                        return
+                    self.store.upsert_series(cfg)
+                    await asyncio.sleep(10)
+                    continue
+
+                try:
+                    await self.create_crew(crew, workers)
+                except ValueError as e:
+                    cfg.consecutive_failures += 1
+                    cfg.record("error", f"could not create crew: {e}")
+                    if cfg.consecutive_failures >= 3:
+                        cfg.status = "paused"
+                        cfg.error = "paused after 3 consecutive failures"
+                        self.store.upsert_series(cfg)
+                        return
+                    self.store.upsert_series(cfg)
+                    await asyncio.sleep(10)
+                    continue
+
+                cfg.current_crew_id = crew.id
+                cfg.record("info", f"crew started: {description}")
+                self.store.upsert_series(cfg)
+                try:
+                    await self.start_crew(crew.id)
+                except ValueError as e:
+                    cfg.consecutive_failures += 1
+                    cfg.record("error", f"could not start crew: {e}")
+                    cfg.current_crew_id = ""
+                    self.store.upsert_series(cfg)
+                    continue
+                status = await self._wait_crew_terminal(crew.id, series_id)
+                self._after_crew(series_id, crew.id, status, action)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            cfg = self.store.get_series(series_id)
+            if cfg is not None:
+                cfg.status = "paused"
+                cfg.error = f"driver error: {type(e).__name__}: {e}"
+                cfg.record("error", cfg.error)
+                self.store.upsert_series(cfg)
+
+    def _after_crew(self, series_id: str, crew_id: str, status: str, action: dict | None = None) -> None:
+        fresh = self.store.get_series(series_id)
+        if fresh is None:
+            return
+        if action is None:
+            meta = self.store.get_crew(crew_id)
+            kind = (meta.metadata.get("action") if meta else "") or ""
+            action = {"type": kind}
+        if fresh.stop_mode == "immediate" or status == CrewStatus.STOPPED.value:
+            fresh.status = "stopped"
+            fresh.current_crew_id = ""
+            fresh.stop_mode = ""
+            fresh.record("info", "series stopped (immediate)")
+            self.store.upsert_series(fresh)
+            return
+        fresh.current_crew_id = ""
+        if status == CrewStatus.DONE.value:
+            fresh.consecutive_failures = 0
+            kind = action.get("type", "")
+            fresh.last_action = kind
+            if kind == "write":
+                fresh.chapters_written += int(action.get("count", 1))
+            elif kind == "refine":
+                fresh.refinements += 1
+            elif kind == "arc":
+                fresh.arc_overhauls += 1
+                try:
+                    fresh.arc_baseline = inspect_state(fresh)["latest"]
+                except Exception:
+                    pass
+            fresh.record("done", f"crew completed ({kind or 'resumed crew'})")
+        else:
+            fresh.consecutive_failures += 1
+            fresh.record("error", f"crew ended with status {status} (failure {fresh.consecutive_failures}/3)")
+            if fresh.consecutive_failures >= 3:
+                fresh.status = "paused"
+                fresh.error = "paused after 3 consecutive crew failures — investigate the last crew, then start the series again"
+        self.store.upsert_series(fresh)
+
     # ------------------------------------------------------------ lifecycle
     async def shutdown(self) -> None:
+        for task in list(self._series_tasks.values()):
+            if not task.done():
+                task.cancel()
+        for task in list(self._series_tasks.values()):
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         for task in list(self._crew_tasks.values()):
             if not task.done():
                 task.cancel()

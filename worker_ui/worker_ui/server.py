@@ -22,6 +22,8 @@ from .novel_crew import NovelCrewSpec, build_novel_crew
 from .ollama import OllamaClient
 from .permissions import WorkspaceJail, walk_workspace
 from .recipes import RecipeCreateSpec, build_recipe, recipe_definitions
+from .continuation import ContinueCrewBody, build_story_continuation
+from .series import CreateSeriesBody, SeriesConfig, inspect_state
 from .schemas import CrewConfig, CrewStep, Deliverable, Event, WorkerConfig
 from .scoring import build_scorecard, write_scorecard
 from .store import Store
@@ -77,6 +79,13 @@ class CreateWorkerBody(BaseModel):
     context_tokens: int = 0
     devin_model: str = "swe"
     devin_permission_mode: str = "dangerous"
+    thinking_level: str = ""
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    repeat_penalty: float | None = None
+    presence_penalty: float | None = None
+    seed: int | None = None
 
 
 class CreateCrewStepBody(BaseModel):
@@ -104,10 +113,26 @@ def create_app(data_dir: Path, workspaces_root: Path, ollama_url: str) -> FastAP
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        resumed = await manager.resume_series()
+        if resumed:
+            print(f"resumed {resumed} series autopilot run(s)")
         yield
         await manager.shutdown()
 
     app = FastAPI(title="Worker Studio", version="0.1.0", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def no_cache_static(request, call_next):
+        """Force revalidation of static assets.
+
+        The SPA is edited iteratively without a build step, so heuristic browser
+        caching otherwise serves stale JS/CSS for days. `no-cache` still allows
+        etag-based revalidation, keeping reloads cheap on localhost.
+        """
+        response = await call_next(request)
+        if request.url.path.startswith("/static/") or request.url.path in ("/", "/index.html"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
     app.state.manager = manager
     app.state.ollama = ollama
 
@@ -303,6 +328,40 @@ def create_app(data_dir: Path, workspaces_root: Path, ollama_url: str) -> FastAP
             raise HTTPException(400, str(e))
         return info.model_dump(mode="json")
 
+    @app.post("/api/crews/{crew_id}/continue")
+    async def continue_crew(crew_id: str, body: ContinueCrewBody):
+        source = get_crew_or_404(crew_id)
+        if source.status == "running":
+            raise HTTPException(409, "cannot continue a crew while it is still running")
+        try:
+            crew, worker_cfgs = build_story_continuation(source, body, manager.store)
+            start = int(crew.metadata.get("entry_number") or 1)
+            end = start + int(crew.metadata.get("chapter_count") or 1) - 1
+            workspace_key = os.path.normcase(str(Path(crew.workspace).resolve()))
+            for existing in manager.list_crews():
+                metadata = existing.config.metadata
+                if metadata.get("template") != "story_continuation":
+                    continue
+                if existing.status not in {"idle", "running"}:
+                    continue
+                if os.path.normcase(str(Path(existing.config.workspace).resolve())) != workspace_key:
+                    continue
+                other_start = int(metadata.get("entry_number") or 1)
+                other_end = other_start + int(metadata.get("chapter_count") or 1) - 1
+                if start <= other_end and other_start <= end:
+                    raise HTTPException(
+                        409,
+                        "a pending or running continuation crew already targets overlapping chapter(s) "
+                        f"{other_start}–{other_end}: {existing.config.name}. Start, stop, or delete that crew first.",
+                    )
+            Path(crew.workspace).mkdir(parents=True, exist_ok=True)
+            info = await manager.create_crew(crew, worker_cfgs)
+            if body.auto_start:
+                info = await manager.start_crew(info.config.id)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return info.model_dump(mode="json")
+
     def get_crew_or_404(crew_id: str):
         info = manager.info_for_crew(crew_id)
         if info is None:
@@ -314,10 +373,10 @@ def create_app(data_dir: Path, workspaces_root: Path, ollama_url: str) -> FastAP
         return get_crew_or_404(crew_id).model_dump(mode="json")
 
     @app.post("/api/crews/{crew_id}/start")
-    async def start_crew(crew_id: str):
+    async def start_crew(crew_id: str, restart: bool = False):
         get_crew_or_404(crew_id)
         try:
-            info = await manager.start_crew(crew_id)
+            info = await manager.start_crew(crew_id, restart=restart)
         except ValueError as e:
             raise HTTPException(409, str(e))
         return info.model_dump(mode="json")
@@ -443,6 +502,76 @@ def create_app(data_dir: Path, workspaces_root: Path, ollama_url: str) -> FastAP
         return {"opened": str(ws)}
 
     # ------------------------------------------------------------ websocket
+    # ------------------------------------------------------------ series autopilot
+    def series_or_404(series_id: str) -> SeriesConfig:
+        cfg = manager.get_series(series_id)
+        if cfg is None:
+            raise HTTPException(404, "series not found")
+        return cfg
+
+    def series_json(cfg: SeriesConfig, progress: bool = False) -> dict:
+        data = cfg.model_dump(mode="json")
+        data["driver_active"] = cfg.id in manager._series_tasks and not manager._series_tasks[cfg.id].done()
+        if progress:
+            try:
+                state = inspect_state(cfg)
+                data["progress"] = {
+                    "latest_chapter": state["latest"],
+                    "below_target": [{"chapter": n, "score": s} for n, s in state["below"]],
+                    "scores": state["scores"],
+                    "arc_exists": state["arc_exists"],
+                    "since_arc": state["since_arc"],
+                }
+            except Exception as e:
+                data["progress"] = {"error": f"{type(e).__name__}: {e}"}
+        return data
+
+    @app.get("/api/series")
+    async def list_series():
+        return [series_json(cfg) for cfg in manager.list_series()]
+
+    @app.post("/api/series")
+    async def create_series(body: CreateSeriesBody):
+        cfg = SeriesConfig(**body.model_dump(exclude={"auto_start"}))
+        try:
+            cfg = await manager.create_series(cfg)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        if body.auto_start:
+            await manager.start_series(cfg.id)
+            cfg = manager.get_series(cfg.id) or cfg
+        return series_json(cfg)
+
+    @app.get("/api/series/{series_id}")
+    async def get_series(series_id: str):
+        return series_json(series_or_404(series_id), progress=True)
+
+    @app.post("/api/series/{series_id}/start")
+    async def start_series(series_id: str):
+        series_or_404(series_id)
+        cfg = await manager.start_series(series_id)
+        return series_json(cfg, progress=False)
+
+    @app.post("/api/series/{series_id}/stop")
+    async def stop_series(series_id: str, body: dict | None = None):
+        series_or_404(series_id)
+        mode = (body or {}).get("mode", "graceful")
+        try:
+            cfg = await manager.stop_series(series_id, mode)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return series_json(cfg, progress=False)
+
+    @app.delete("/api/series/{series_id}")
+    async def delete_series(series_id: str):
+        try:
+            ok = await manager.delete_series(series_id)
+        except ValueError as e:
+            raise HTTPException(409, str(e))
+        if not ok:
+            raise HTTPException(404, "series not found")
+        return {"ok": True}
+
     @app.websocket("/ws")
     async def ws(websocket: WebSocket):
         await websocket.accept()

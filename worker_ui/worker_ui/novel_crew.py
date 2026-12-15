@@ -113,7 +113,7 @@ class NovelCrewSpec(BaseModel):
     work_title: str
     entry_title: str = ""
     form: Literal["chapter", "story"] = "chapter"
-    entry_number: int = Field(default=1, ge=1, le=999)
+    entry_number: int = Field(default=1, ge=0, le=999)  # 0 is valid: prologues are numbered 0
     chapter_count: int = Field(default=1, ge=1, le=50)
     premise: str
     default_model: str = ""
@@ -127,6 +127,7 @@ class NovelCrewSpec(BaseModel):
     max_parallel: int = Field(default=3, ge=1, le=10)
     council_mode: Literal["panel", "compact", "full"] = "panel"
     council_members: list[str] = Field(default_factory=list)
+    thinking: bool = False
     overwrite: bool = False
 
 
@@ -160,6 +161,39 @@ def deliverable(
         must_not_contain=forbidden or [],
         json_required=json_required or {},
     )
+
+
+PROHIBITED_MANUSCRIPT_META = [
+    "exit pressure",
+    "Exit pressure",
+    "Exit Pressure",
+    "scene needed",
+    "The scene needed",
+    "Battle design notes",
+    "Council Packet",
+    "Council review",
+    "Council reviewer",
+    "Smallest effective directives",
+    "Persona score:",
+    "Overall score:",
+    "Mandate score:",
+    "Cultivation score:",
+    "Contest score:",
+    "## Tribunal",
+    "## Fatal directives",
+    "## Revision decisions",
+    "Elder of Heavens Mandate",
+    "Elder of Characters",
+    "Elder of Conflict",
+    "Elder of Cultivation",
+    "Elder of Worldbuilding",
+    "Elder of Mystery",
+    "Elder of Emotion",
+    "Elder of Battles",
+    "Elder of Pacing",
+    "Elder of Readers",
+    "Elder of Devils Advocate",
+]
 
 
 def prefix_for(spec: NovelCrewSpec) -> str:
@@ -320,6 +354,7 @@ def make_worker(
     reference_root: str,
     required_reads: list[str] | None = None,
     context_tokens: int = 12000,
+    repeat_penalty: float | None = None,
 ) -> WorkerConfig:
     return WorkerConfig(
         name=name,
@@ -328,6 +363,7 @@ def make_worker(
         max_iterations=max_iterations,
         temperature=temperature,
         context_tokens=context_tokens,
+        repeat_penalty=repeat_penalty,
         thinking=False,
         allow_shell=False,
         allow_web=False,
@@ -397,8 +433,8 @@ REQUIREMENTS
 - The central contest may be a duel, siege, chase, negotiation, examination, heist, auction, debate, infiltration, or clash of supernatural powers. Make objectives asymmetric and adaptation matter.
 - Establish what the protagonist wants before the contest, give the opposition legitimate reasons, use terrain or circumstance actively, include a meaningful reversal, and make cost persist.
 - Avoid unexplained powers, convenient opponent incompetence, and repetitive attack-counterattack choreography.
-- End with the exit pressure named in the outline.
-- Keep the draft as clean scene-level prose only; do not include review notes, battle design notes, process commentary, or outline bullets. Battle logic should be embodied in the scenes.
+- End on the unresolved pressure or hook specified in the outline, but dramatize it through consequence and image rather than naming the structural label.
+- Keep the draft as clean scene-level prose only; do not include review notes, battle design notes, process commentary, outline bullets, or structural labels. Battle logic and exit pressure should be embodied in the scenes, never named as craft machinery. Do not write phrases such as "the exit pressure mounted" or "the scene needed a reversal"; write the actual pressure, reversal, and cost instead.
 - This is a draft for Council review, not the final manuscript.
 - For a long file, write it in chunks using write_file then append_file. Verify the complete file exists before finishing.
 """.strip()
@@ -537,7 +573,7 @@ REVISION RULES
 - Apply the smallest effective revision that fixes structural problems, but do not compress the draft into a synopsis.
 - Preserve strong images, lines, tactics and emotional turns from the draft; revise scenes rather than summarizing them.
 - The final manuscript must be scene-level narrative prose with concrete action, dialogue or interiority where the draft uses them. It must not read like an outline, review, synopsis, or meta-commentary about the story.
-- The final manuscript must be clean prose; do not include review notes, battle design notes, or meta-commentary in it.
+- The final manuscript must be clean prose; do not include review notes, Elder comments, scoring lines, battle design notes, planning labels, or meta-commentary in it. Council directives must be translated into scene-level changes, never copied or discussed in the manuscript. Structural beats such as exit pressure must be embodied narratively, not labelled or narrated as craft machinery.
 - Target at least {spec.draft_min_chars} characters of manuscript prose unless the draft itself was shorter.
 - Causality, character logic, power cost, contest reversal and exit pressure must all survive revision.
 - For long files, write them in chunks using write_file then append_file rather than emitting one very large tool call.
@@ -626,7 +662,13 @@ def build_novel_crew(spec: NovelCrewSpec) -> tuple[CrewConfig, dict[str, WorkerC
             f"Draft Writer {n}",
             writer_prompt(spec, base, ch, context),
             model(spec.writer_model),
-            [deliverable(str(ch["draft"]), spec.draft_min_chars)],
+            [
+                deliverable(
+                    str(ch["draft"]),
+                    spec.draft_min_chars,
+                    forbidden=PROHIBITED_MANUSCRIPT_META,
+                )
+            ],
             65,
             0.75,
             reference_root,
@@ -636,6 +678,7 @@ def build_novel_crew(spec: NovelCrewSpec) -> tuple[CrewConfig, dict[str, WorkerC
                 base["series_packet"],
                 str(ch["outline"]),
             ],
+            repeat_penalty=1.05,
         )
         steps.append(
             CrewStep(
@@ -717,7 +760,7 @@ def build_novel_crew(spec: NovelCrewSpec) -> tuple[CrewConfig, dict[str, WorkerC
                 deliverable(
                     str(ch["final"]),
                     max(800, int(spec.draft_min_chars * 0.85)),
-                    forbidden=["## Battle design notes", "### Exit Pressure", "## Exit pressure", "## Council review"],
+                    forbidden=PROHIBITED_MANUSCRIPT_META,
                 ),
             ],
             60,
@@ -729,6 +772,7 @@ def build_novel_crew(spec: NovelCrewSpec) -> tuple[CrewConfig, dict[str, WorkerC
                 base["series_packet"],
                 str(ch["outline"]),
             ],
+            repeat_penalty=1.05,
         )
         steps.append(
             CrewStep(
@@ -807,4 +851,8 @@ def build_novel_crew(spec: NovelCrewSpec) -> tuple[CrewConfig, dict[str, WorkerC
             "council_members": [member["display"] for member in council_members_for(spec)],
         },
     )
+    if spec.thinking:
+        for worker in workers.values():
+            worker.thinking = True
+    crew.metadata["thinking"] = spec.thinking
     return crew, workers, protected_output_paths(spec)

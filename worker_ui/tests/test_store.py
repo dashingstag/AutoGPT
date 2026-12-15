@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from worker_ui.schemas import Event, WorkerConfig
+from worker_ui.schemas import Event, WorkerConfig, WorkerRunState, WorkerStatus
 from worker_ui.store import Store
 
 
@@ -49,6 +49,44 @@ def test_token_events_not_persisted(tmp_path: Path):
     events = store.read_events("w1")
     assert len(events) == 1
     assert events[0].kind == "info"
+
+
+def test_run_state_roundtrip(tmp_path: Path):
+    store = Store(tmp_path)
+    cfg = WorkerConfig(name="Stateful", model="m", task="t")
+    store.upsert_config(cfg)
+    store.upsert_run_state(
+        WorkerRunState(
+            worker_id=cfg.id,
+            status=WorkerStatus.DONE,
+            iteration=4,
+            started_at=1.0,
+            ended_at=2.0,
+            result_summary="completed",
+        )
+    )
+    got = Store(tmp_path).get_run_state(cfg.id)
+    assert got is not None
+    assert got.status == WorkerStatus.DONE
+    assert got.result_summary == "completed"
+    assert got.iteration == 4
+
+
+def test_run_state_backfilled_from_events_and_interrupted(tmp_path: Path):
+    store = Store(tmp_path)
+    cfg = WorkerConfig(name="Interrupted", model="m", task="t")
+    store.upsert_config(cfg)
+    store.append_event(Event(worker_id=cfg.id, kind="status", status="running", iteration=1, ts=10.0))
+    store.append_event(Event(worker_id=cfg.id, kind="question", text="continue?", ts=11.0))
+    store.append_event(Event(worker_id=cfg.id, kind="status", status="waiting_input", iteration=2, ts=12.0))
+
+    got = Store(tmp_path).get_run_state(cfg.id)
+    assert got is not None
+    assert got.status == WorkerStatus.INTERRUPTED
+    assert got.started_at == 10.0
+    assert got.ended_at == 12.0
+    assert got.iteration == 2
+    assert got.pending_question == ""
 
 
 def test_corrupt_config_file_recovers(tmp_path: Path):

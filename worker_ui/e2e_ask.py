@@ -8,7 +8,7 @@ import time
 import httpx
 
 BASE = "http://127.0.0.1:8788"
-MODEL = sys.argv[1] if len(sys.argv) > 1 else "qwen3:8b"
+MODEL = sys.argv[1] if len(sys.argv) > 1 else "mimo-v2.6:9b"
 TIMEOUT = 300
 
 TASK = (

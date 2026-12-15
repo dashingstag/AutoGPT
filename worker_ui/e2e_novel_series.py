@@ -232,7 +232,7 @@ def main() -> None:
     parser.add_argument("--work-title", required=True)
     parser.add_argument("--entry-title", required=True)
     parser.add_argument("--premise", required=True)
-    parser.add_argument("--model", default="qwen3:8b")
+    parser.add_argument("--model", default="mimo-v2.6:9b")
     parser.add_argument("--entry-number", type=int, default=1)
     parser.add_argument("--chapter-count", type=int, default=10)
     parser.add_argument("--draft-min-chars", type=int, default=2500)

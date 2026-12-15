@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Worker Studio</title>
-<link rel="stylesheet" href="/static/style.css?v=recipe-ui-2">
+<link rel="stylesheet" href="/static/style.css?v=qol-resume-1">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚙️</text></svg>">
 </head>
 <body>
@@ -14,6 +14,7 @@
     <span class="brand-name">Worker Studio</span>
     <span class="brand-sub">local AutoGPT workers on Ollama</span>
   </div>
+  <button id="btn-notifications" class="btn btn-ghost btn-sm" title="Enable browser notifications for waiting input and errors">🔔 alerts off</button>
   <div id="ollama-pill" class="pill pill-unknown" title="Ollama connection status">
     <span class="dot"></span><span id="ollama-text">connecting…</span>
   </div>
@@ -25,9 +26,12 @@
       <span>Studio</span>
       <span class="sidebar-actions">
         <button id="btn-new-crew" class="btn btn-primary btn-sm" title="Create a coordinated novel-writing crew">+ Crew</button>
+        <button id="btn-new-series" class="btn btn-primary btn-sm" title="Create a continuous series autopilot">+ Series</button>
         <button id="btn-new-worker" class="btn btn-ghost btn-sm" title="Create a single worker">+ Worker</button>
       </span>
     </div>
+    <div id="attention-panel" hidden></div>
+    <div id="series-list"></div>
     <div id="worker-list"></div>
     <div id="term-panel">
       <div id="term-head">
@@ -70,7 +74,13 @@
 
       <div class="worker-body">
         <div id="console-wrap">
+          <div id="console-head">
+            <span class="console-title">Worker process</span>
+            <span class="console-subtitle">reasoning · tool actions · intermediate file payloads · results</span>
+            <button id="btn-expand-tools" type="button" class="btn btn-ghost btn-xs" title="Expand or collapse all tool details">Expand tools</button>
+          </div>
           <div id="console"></div>
+          <button id="console-jump" class="console-jump" hidden>↓ new events</button>
           <div id="input-bar">
             <div id="question-banner" hidden></div>
             <div class="input-row">
@@ -93,6 +103,30 @@
       </div>
     </div>
 
+    <div id="series-view" hidden>
+      <div class="worker-header">
+        <div class="wh-left">
+          <h2 id="sv-name"></h2>
+          <span class="badge badge-crew">series</span>
+          <span id="sv-status" class="badge"></span>
+        </div>
+        <div class="wh-actions">
+          <button id="btn-series-start" class="btn btn-success btn-sm" title="Start or resume the autopilot">▶ Start</button>
+          <button id="btn-series-stop-graceful" class="btn btn-danger btn-sm" hidden title="Let the current crew finish, then stop">■ Stop after current crew</button>
+          <button id="btn-series-stop-now" class="btn btn-danger btn-sm" hidden title="Halt the running crew immediately">⏹ Halt now</button>
+          <button id="btn-series-delete" class="btn btn-ghost btn-sm btn-danger-text" title="Delete the series run (files are kept)">Delete</button>
+        </div>
+      </div>
+      <div id="sv-progress" class="series-progress"></div>
+      <div class="crew-body">
+        <div id="sv-detail"></div>
+        <div id="crew-console-wrap">
+          <div class="crew-console-head">Autopilot log <span class="crew-console-hint">every scheduling decision and crew outcome</span></div>
+          <div id="sv-log" class="series-log"></div>
+        </div>
+      </div>
+    </div>
+
     <div id="crew-view" hidden>
       <div class="worker-header">
         <div class="wh-left">
@@ -102,21 +136,145 @@
         </div>
         <div class="wh-actions">
           <button id="btn-crew-start" class="btn btn-success btn-sm">▶ Start crew</button>
+          <button id="btn-crew-restart" class="btn btn-ghost btn-sm" title="Rerun every step, including completed steps">Restart all</button>
           <button id="btn-crew-stop" class="btn btn-danger btn-sm" hidden>■ Stop crew</button>
+          <button id="btn-crew-continue" class="btn btn-primary btn-sm" title="Refine a finished chapter or write following chapters">↻ Continue</button>
           <button id="btn-crew-clear" class="btn btn-ghost btn-sm" title="Clear the orchestration log">Clear log</button>
           <button id="btn-crew-delete" class="btn btn-ghost btn-sm btn-danger-text" title="Delete crew and worker configs (files are kept)">Delete</button>
         </div>
       </div>
       <div id="crew-meta" class="crew-meta"></div>
+      <div id="crew-scorecard" class="crew-scorecard" hidden></div>
       <div class="crew-body">
         <div id="crew-pipeline"></div>
         <div id="crew-console-wrap">
-          <div class="crew-console-head">Orchestration log</div>
+          <div class="crew-console-head">Orchestration log <span class="crew-console-hint">click a step's process button for worker reasoning and intermediate outputs</span></div>
           <div id="crew-console"></div>
+          <button id="crew-console-jump" class="console-jump" hidden>↓ new events</button>
         </div>
       </div>
     </div>
   </main>
+</div>
+
+<!-- Series autopilot creation modal -->
+<div id="series-modal-overlay" hidden>
+  <div id="series-modal">
+    <div class="modal-head">
+      <h3>New series autopilot</h3>
+      <button class="btn btn-ghost btn-sm" onclick="closeSeriesModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="crew-intro">
+        A series autopilot writes forward toward the target chapter in batches, interleaves
+        refinement passes over below-target chapters, consolidates the series arc every few
+        chapters, and keeps going until you stop it. Crews appear in the normal crew list as they run.
+      </div>
+      <label class="field">
+        <span class="field-label">Workspace folder <span class="field-hint">novel root, e.g. C:\Workspace\Novel</span></span>
+        <div class="workspace-row">
+          <input id="s-workspace" type="text" placeholder="C:\Workspace\Novel">
+          <button type="button" id="btn-browse-series-ws" class="btn btn-sm">Open folder…</button>
+        </div>
+      </label>
+      <div class="field-grid">
+        <label class="field">
+          <span class="field-label">Project folder</span>
+          <input id="s-project" type="text" placeholder="Story of Will">
+        </label>
+        <label class="field">
+          <span class="field-label">Work title</span>
+          <input id="s-work-title" type="text" placeholder="The Will of Fortune">
+        </label>
+      </div>
+      <div class="field-grid">
+        <label class="field">
+          <span class="field-label">Target chapter</span>
+          <input id="s-target-chapter" type="number" min="1" max="999" value="100">
+        </label>
+        <label class="field">
+          <span class="field-label">Target score</span>
+          <input id="s-target-score" type="number" min="1" max="100" value="90">
+        </label>
+      </div>
+      <div class="field-grid">
+        <label class="field">
+          <span class="field-label">Chapters per write batch</span>
+          <input id="s-write-batch" type="number" min="1" max="10" value="3">
+        </label>
+        <label class="field">
+          <span class="field-label">Arc overhaul every N chapters</span>
+          <input id="s-arc-every" type="number" min="2" max="100" value="10">
+        </label>
+      </div>
+      <label class="field">
+        <span class="field-label">Premise <span class="field-hint">(optional — blank means "continue from canon files")</span></span>
+        <textarea id="s-premise" rows="3" placeholder="Leave blank to let the arc architect infer the premise from existing chapters"></textarea>
+      </label>
+      <div class="field-grid">
+        <label class="field">
+          <span class="field-label">Architect model</span>
+          <select id="s-architect-model"></select>
+        </label>
+        <label class="field">
+          <span class="field-label">Writer model</span>
+          <select id="s-writer-model"></select>
+        </label>
+      </div>
+      <div class="field-grid">
+        <label class="field">
+          <span class="field-label">Council model</span>
+          <select id="s-council-model"></select>
+        </label>
+        <label class="field">
+          <span class="field-label">Editor model</span>
+          <select id="s-editor-model"></select>
+        </label>
+      </div>
+      <div class="field-grid">
+        <label class="field">
+          <span class="field-label">Continuity model</span>
+          <select id="s-continuity-model"></select>
+        </label>
+        <label class="field thinking-field">
+          <span class="field-label">Thinking</span>
+          <select id="s-thinking">
+            <option value="off">off</option>
+            <option value="on">on</option>
+            <option value="low" selected>low — light reasoning</option>
+            <option value="medium">medium — balanced</option>
+            <option value="xhigh">xhigh — maximum (slowest)</option>
+          </select>
+        </label>
+      </div>
+      <div class="field-grid">
+        <label class="field">
+          <span class="field-label">Council mode</span>
+          <select id="s-council-mode">
+            <option value="compact" selected>compact — key Elders only</option>
+            <option value="panel">panel — single council voice</option>
+            <option value="full">full — all Elders (slow)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">Max parallel workers</span>
+          <input id="s-max-parallel" type="number" min="1" max="10" value="3">
+        </label>
+      </div>
+      <label class="toggle">
+        <input id="s-include-graph" type="checkbox" checked>
+        <span>Curate the knowledge graph after every crew <small>entities, relationships and chronology in Knowledge Base/Ontology; the harness rebuilds and validates automatically</small></span>
+      </label>
+      <label class="toggle">
+        <input id="s-auto-start" type="checkbox" checked>
+        <span>Start immediately after creation</span>
+      </label>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeSeriesModal()">Cancel</button>
+      <button id="btn-save-series" class="btn btn-primary">Create series</button>
+    </div>
+  </div>
 </div>
 
 <!-- Worker create/edit modal -->
@@ -187,11 +345,49 @@
           </label>
         </div>
         <div class="toggles">
-          <label class="toggle"><input id="f-thinking" type="checkbox"><span>Enable thinking <small>(deeper reasoning, slower — qwen3-family only)</small></span></label>
+          <label class="field thinking-field">
+            <span class="field-label">Thinking <span class="field-hint">(deeper reasoning, slower — levels need a qwen3.5-family model)</span></span>
+            <select id="f-thinking">
+              <option value="off">off</option>
+              <option value="on">on</option>
+              <option value="low">low — light reasoning</option>
+              <option value="medium">medium — balanced</option>
+              <option value="xhigh">xhigh — maximum (slowest)</option>
+            </select>
+          </label>
           <label class="toggle"><input id="f-shell" type="checkbox"><span>Shell commands <small>⚠ worker can run any command as your user</small></span></label>
           <label class="toggle"><input id="f-web" type="checkbox"><span>Web access <small>fetch web pages</small></span></label>
           <label class="toggle"><input id="f-ask" type="checkbox"><span>May ask you questions <small>pause and wait for your input when blocked</small></span></label>
         </div>
+        <details id="f-sampling-details" class="sampling-details">
+          <summary>Sampling overrides <span class="field-hint">blank = use the model's own tuned defaults</span></summary>
+          <div class="field-grid sampling-grid">
+            <label class="field">
+              <span class="field-label">top_p</span>
+              <input id="f-top-p" type="number" min="0" max="1" step="0.05" placeholder="model default">
+            </label>
+            <label class="field">
+              <span class="field-label">top_k</span>
+              <input id="f-top-k" type="number" min="0" max="500" step="1" placeholder="model default">
+            </label>
+            <label class="field">
+              <span class="field-label">min_p</span>
+              <input id="f-min-p" type="number" min="0" max="1" step="0.01" placeholder="model default">
+            </label>
+            <label class="field">
+              <span class="field-label">repeat_penalty</span>
+              <input id="f-repeat-penalty" type="number" min="0" max="2" step="0.01" placeholder="model default">
+            </label>
+            <label class="field">
+              <span class="field-label">presence_penalty</span>
+              <input id="f-presence-penalty" type="number" min="-2" max="2" step="0.1" placeholder="model default">
+            </label>
+            <label class="field">
+              <span class="field-label">seed</span>
+              <input id="f-seed" type="number" min="0" step="1" placeholder="random">
+            </label>
+          </div>
+        </details>
       </div>
       <label class="field">
         <span class="field-label">Extra instructions <span class="field-hint">(optional)</span></span>
@@ -214,7 +410,7 @@
     </div>
     <div class="modal-body">
       <div class="crew-intro">
-        Choose a crew recipe. Story crews plan, draft, Council-review, revise and continuity-check fiction; setup crews initialize ambiguous workspaces; coding crews prove the same handoff pattern for implementation work.
+        Choose a crew recipe. Story crews plan, draft, Council-review, revise and continuity-check fiction; worldbuilding crews develop world canon and a knowledge graph; setup crews initialize ambiguous workspaces; coding crews prove the same handoff pattern for implementation work.
       </div>
       <label class="field">
         <span class="field-label">Crew recipe</span>
@@ -262,6 +458,27 @@
         </label>
       </div>
 
+      <div id="c-worldbuilding-fields" class="recipe-fieldset" data-recipe-kind="worldbuilding" hidden>
+        <label class="field">
+          <span class="field-label">Worldbuilding objective</span>
+          <textarea id="c-worldbuilding-objective" rows="6" placeholder="Describe the world, genre, scope, required elements, constraints, and what stories or games it must support…" data-recipe-field="worldbuilding_objective"></textarea>
+        </label>
+        <div class="field-grid">
+          <label class="field">
+            <span class="field-label">World name <span class="field-hint">(optional when target folder names it)</span></span>
+            <input id="c-world-name" type="text" placeholder="e.g. The Storm Tithe Realm" data-recipe-field="work_title">
+          </label>
+          <label class="field">
+            <span class="field-label">Theme <span class="field-hint">(optional)</span></span>
+            <input id="c-world-theme" type="text" placeholder="e.g. mythic political fantasy" data-recipe-field="theme">
+          </label>
+        </div>
+        <label class="toggle">
+          <input id="c-run-graph-commands" type="checkbox" data-recipe-field="run_graph_commands">
+          <span>Run ontology build/validation when available <small>enables shell for the final QA worker only; shell commands are not jailed</small></span>
+        </label>
+      </div>
+
       <div id="c-setup-fields" class="recipe-fieldset" data-recipe-kind="setup" hidden>
         <label class="field">
           <span class="field-label">Ambiguous requirement</span>
@@ -288,29 +505,29 @@
         <summary>Advanced story and model controls</summary>
         <div class="advanced-body">
           <div class="field-grid">
-            <label class="field">
+            <label class="field" data-story-advanced>
               <span class="field-label">Story project</span>
               <input id="c-project" type="text" value="Story of Cycles">
             </label>
-            <label class="field">
+            <label class="field" data-story-advanced>
               <span class="field-label">Work title</span>
               <input id="c-work-title" type="text" placeholder="e.g. The Azure Peak Lens">
             </label>
           </div>
           <div class="field-grid">
-            <label class="field">
+            <label class="field" data-story-advanced>
               <span class="field-label">Form</span>
               <select id="c-form">
                 <option value="chapter">Novel chapter → Chapters/</option>
                 <option value="story">Short story → Stories/</option>
               </select>
             </label>
-            <label class="field">
+            <label class="field" data-story-advanced>
               <span class="field-label">First chapter</span>
               <input id="c-number" type="number" min="1" max="999" value="1">
             </label>
           </div>
-          <label class="field">
+          <label class="field" data-story-advanced>
             <span class="field-label">Chapter / story title</span>
             <input id="c-entry-title" type="text" placeholder="e.g. The Lens at the Azure Peak">
           </label>
@@ -334,16 +551,26 @@
               <select id="c-model-editor" class="crew-model"></select>
             </label>
           </div>
+          <label class="field thinking-field">
+            <span class="field-label">Thinking <span class="field-hint">captures model-native reasoning in each worker's process view; levels need qwen3.5-family models</span></span>
+            <select id="c-thinking">
+              <option value="off">off</option>
+              <option value="on" selected>on</option>
+              <option value="low">low — light reasoning</option>
+              <option value="medium">medium — balanced</option>
+              <option value="xhigh">xhigh — maximum (slowest)</option>
+            </select>
+          </label>
           <div class="field-grid">
             <label class="field">
               <span class="field-label">Continuity model</span>
               <select id="c-model-continuity" class="crew-model"></select>
             </label>
-            <label class="field">
+            <label class="field" data-story-advanced>
               <span class="field-label">Draft minimum chars <span class="field-hint">lower for tests</span></span>
               <input id="c-draft-min" type="number" min="300" max="100000" value="2500" step="100">
             </label>
-            <label class="field">
+            <label class="field" data-story-advanced>
               <span class="field-label">Council target average</span>
               <input id="c-target-score" type="number" min="1" max="100" value="90">
             </label>
@@ -359,6 +586,62 @@
     <div class="modal-foot">
       <button class="btn btn-ghost" onclick="closeCrewModal()">Cancel</button>
       <button id="btn-save-crew" class="btn btn-primary">Create crew</button>
+    </div>
+  </div>
+</div>
+
+
+<!-- Crew continuation modal -->
+<div id="continue-modal-overlay" hidden>
+  <div id="continue-modal">
+    <div class="modal-head">
+      <h3>Continue crew work</h3>
+      <button class="btn btn-ghost btn-sm" onclick="closeContinueModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="continue-source" class="crew-intro"></div>
+      <div id="continue-recommendation" class="crew-intro continuation-recommendation">Reading Council scorecard…</div>
+      <label class="field">
+        <span class="field-label">Continuation action</span>
+        <select id="cont-action">
+          <option value="write_next_chapter">Write the next chapter</option>
+          <option value="write_next_chapters">Write the next X chapters</option>
+          <option value="refine_chapter">Refine an existing chapter</option>
+        </select>
+      </label>
+      <div class="field-grid">
+        <label class="field">
+          <span class="field-label" id="cont-chapter-label">Start chapter <span class="field-hint">(blank = auto)</span></span>
+          <input id="cont-chapter" type="number" min="1" max="999" placeholder="auto">
+        </label>
+        <label class="field" id="cont-count-row" hidden>
+          <span class="field-label">How many chapters?</span>
+          <input id="cont-count" type="number" min="1" max="10" value="2">
+        </label>
+      </div>
+      <label class="field" id="cont-title-row">
+        <span class="field-label">Next chapter title <span class="field-hint">(optional)</span></span>
+        <input id="cont-entry-title" type="text" placeholder="e.g. The First Cost">
+      </label>
+      <label class="field">
+        <span class="field-label">Council target average</span>
+        <input id="cont-target-score" type="number" min="1" max="100" value="90">
+      </label>
+      <label class="field">
+        <span class="field-label">Instructions <span class="field-hint">(optional)</span></span>
+        <textarea id="cont-instructions" rows="5" placeholder="e.g. Make the cost more visible, follow the consequences into the city, tighten the duel logic…"></textarea>
+      </label>
+      <div class="crew-intro continuation-note">
+        Continuations create a new linked crew rather than rerunning the finished one. Multi-chapter batches are sequential by default so later chapters inherit actual consequences. Refinement archives the existing manuscript before overwriting it.
+      </div>
+      <label class="toggle">
+        <input id="cont-auto-start" type="checkbox">
+        <span>Start the continuation crew immediately <small>otherwise inspect it and press Start crew yourself</small></span>
+      </label>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" onclick="closeContinueModal()">Cancel</button>
+      <button id="btn-save-continuation" class="btn btn-primary">Create continuation</button>
     </div>
   </div>
 </div>
@@ -400,6 +683,6 @@
 </div>
 
 <div id="toast-wrap"></div>
-<script src="/static/app.js?v=recipe-ui-2"></script>
+<script src="/static/app.js?v=series-graph-2"></script>
 </body>
 </html>

@@ -58,7 +58,7 @@ def main() -> None:
     parser.add_argument("--url", default="http://127.0.0.1:8788/")
     parser.add_argument("--workdir", required=True)
     parser.add_argument("--novel-root", default=r"C:\Workspace\Novel")
-    parser.add_argument("--model", default="qwen3:8b")
+    parser.add_argument("--model", default="mimo-v2.6:9b")
     parser.add_argument("--target-score", type=int, default=90)
     parser.add_argument("--max-concurrency", type=int, default=3)
     args = parser.parse_args()

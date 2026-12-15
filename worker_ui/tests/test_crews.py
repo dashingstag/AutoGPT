@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from worker_ui.schemas import WorkerStatus
+from worker_ui.schemas import WorkerRunState, WorkerStatus
 from worker_ui.server import create_app
 
 
@@ -120,6 +120,12 @@ async def test_novel_crew_template(client: AsyncClient, tmp_path):
     writer = next(w for w in workers if w["config"]["crew_step"] == "writer_01")
     assert writer["config"]["deliverables"][0]["path"].endswith("Chapter 1 - The Lens at the Azure Peak - Draft.md")
     assert writer["config"]["deliverables"][0]["min_bytes"] == 800
+    assert "exit pressure" in writer["config"]["deliverables"][0]["must_not_contain"]
+    assert "The scene needed" in writer["config"]["deliverables"][0]["must_not_contain"]
+    editor = next(w for w in workers if w["config"]["crew_step"] == "editor_01")
+    final_deliverable = next(d for d in editor["config"]["deliverables"] if d["path"].endswith("Chapter 1 - The Lens at the Azure Peak.md"))
+    assert "Elder of Characters" in final_deliverable["must_not_contain"]
+    assert "Persona score:" in final_deliverable["must_not_contain"]
 
     final = tmp_path / "Story of Cycles" / "The Azure Peak Lens" / "Chapters" / "Chapter 1 - The Lens at the Azure Peak.md"
     final.parent.mkdir(parents=True)
@@ -173,3 +179,113 @@ async def test_crew_orchestrator_runs_dependency_graph(app, client: AsyncClient,
     assert starts.index(first_id) < starts.index(second_id)
     assert (tmp_path / "one.txt").exists()
     assert (tmp_path / "two.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_crew_resume_skips_completed_valid_steps(app, client: AsyncClient, tmp_path, monkeypatch):
+    resp = await client.post("/api/crews", json=crew_payload(tmp_path))
+    assert resp.status_code == 200, resp.text
+    crew = resp.json()
+    manager = app.state.manager
+    steps = {s["key"]: s for s in crew["steps"]}
+    first_id = steps["first"]["worker_id"]
+    second_id = steps["second"]["worker_id"]
+    (tmp_path / "one.txt").write_text("already complete", encoding="utf-8")
+    manager.store.upsert_run_state(
+        WorkerRunState(
+            worker_id=first_id,
+            status=WorkerStatus.DONE,
+            iteration=3,
+            started_at=1.0,
+            ended_at=2.0,
+            result_summary="first step finished",
+        )
+    )
+
+    starts = []
+
+    async def fake_start(worker_id):
+        starts.append(worker_id)
+        cfg = manager.store.get_config(worker_id)
+        for item in cfg.deliverables:
+            path = tmp_path / item.path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x" * max(1, item.min_bytes), encoding="utf-8")
+        manager._workers[worker_id] = SimpleNamespace(
+            status=WorkerStatus.DONE,
+            iteration=1,
+            started_at=3.0,
+            ended_at=4.0,
+            result_summary="fake complete",
+            error="",
+            pending_question="",
+        )
+        return manager.info_for(worker_id)
+
+    monkeypatch.setattr(manager, "start_worker", fake_start)
+    start = await client.post(f"/api/crews/{crew['config']['id']}/start")
+    assert start.status_code == 200, start.text
+
+    deadline = asyncio.get_running_loop().time() + 5
+    while asyncio.get_running_loop().time() < deadline:
+        info = (await client.get(f"/api/crews/{crew['config']['id']}")).json()
+        if info["status"] in ("done", "error", "stopped"):
+            break
+        await asyncio.sleep(0.05)
+    assert info["status"] == "done", info
+    assert starts == [second_id]
+    assert steps and info["steps"][0]["result_summary"] == "first step finished"
+
+    starts.clear()
+    restart = await client.post(f"/api/crews/{crew['config']['id']}/start?restart=true")
+    assert restart.status_code == 200, restart.text
+    deadline = asyncio.get_running_loop().time() + 5
+    while asyncio.get_running_loop().time() < deadline:
+        info = (await client.get(f"/api/crews/{crew['config']['id']}")).json()
+        if info["status"] in ("done", "error", "stopped"):
+            break
+        await asyncio.sleep(0.05)
+    assert info["status"] == "done", info
+    assert set(starts) == {first_id, second_id}
+
+
+def test_legacy_novel_builder_propagates_thinking(tmp_path):
+    from worker_ui.novel_crew import NovelCrewSpec, build_novel_crew
+
+    spec = NovelCrewSpec(
+        workspace=str(tmp_path),
+        work_title="Thinking Smoke",
+        premise="A archivist discovers a memory tax.",
+        chapter_count=1,
+        default_model="m",
+        draft_min_chars=800,
+        thinking=True,
+    )
+    crew, workers, _protected = build_novel_crew(spec)
+    assert crew.metadata["thinking"] is True
+    assert workers
+    assert all(worker.thinking is True for worker in workers.values())
+
+
+def test_prose_roles_carry_repeat_penalty_and_other_roles_do_not(tmp_path):
+    from worker_ui.novel_crew import NovelCrewSpec, build_novel_crew
+
+    spec = NovelCrewSpec(
+        workspace=str(tmp_path),
+        project="P",
+        work_title="W",
+        premise="premise",
+        architect_model="m",
+        writer_model="m",
+        council_model="m",
+        editor_model="m",
+        continuity_model="m",
+    )
+    _crew, workers, _protected = build_novel_crew(spec)
+    writers = [w for k, w in workers.items() if k.startswith("writer_")]
+    editors = [w for k, w in workers.items() if k.startswith("editor_")]
+    others = [w for k, w in workers.items() if not k.startswith(("writer_", "editor_"))]
+    assert writers and editors and others
+    assert all(w.repeat_penalty == 1.05 for w in writers)
+    assert all(w.repeat_penalty == 1.05 for w in editors)
+    assert all(w.repeat_penalty is None for w in others)

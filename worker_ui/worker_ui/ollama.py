@@ -69,6 +69,16 @@ class OllamaClient:
             )
         return models
 
+    async def show_model(self, model: str) -> dict[str, Any]:
+        """Return Ollama's /api/show metadata for one model (modelfile, system, parameters)."""
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                resp = await client.post(f"{self.base_url}/api/show", json={"model": model})
+                resp.raise_for_status()
+                return resp.json()
+        except httpx.HTTPError:
+            return {}
+
     async def chat(
         self,
         model: str,
@@ -78,6 +88,7 @@ class OllamaClient:
         context_tokens: int = 0,
         think: bool | None = None,
         stream_cb: StreamCallback | None = None,
+        sampling: dict[str, Any] | None = None,
     ) -> ChatResult:
         payload: dict[str, Any] = {
             "model": model,
@@ -87,6 +98,8 @@ class OllamaClient:
         }
         if context_tokens > 0:
             payload["options"]["num_ctx"] = context_tokens
+        if sampling:
+            payload["options"].update({k: v for k, v in sampling.items() if v is not None})
         if tools:
             payload["tools"] = tools
         if think is not None:

@@ -16,9 +16,10 @@ account — one Python process and your browser.
 - **Multiple workers in parallel** — run as many as your GPU/CPU can handle; each is
   an independent async task in one server process.
 - **Coordinated crews** — group workers into a dependency graph and press one
-  Start button. A built-in novel-writing crew follows the `Structure.md` convention
-  of a Novel workspace: architect → writer → parallel Council reviewers → editor →
-  continuity keeper, handing off through markdown files.
+  Start button. Built-in recipes cover story production (architect → writer →
+  Council reviewers → editor → continuity), worldbuilding (parallel canon
+  specialists → consistency review → world bible → knowledge-graph curation),
+  workspace setup, and small coding tasks, handing off through markdown files.
 - **Required deliverables** — workers can be given files they must produce; the
   finish tool rejects completion until those files exist and satisfy size/content checks.
 - **Models without native tool calling** (e.g. gemma3) are supported through a
@@ -63,16 +64,134 @@ python run.py --port 8788 --host 127.0.0.1 --ollama http://localhost:11434
 5. Inspect produced files in the right-hand panel — or press **⇱ Open** there to
    open the workspace folder itself in your OS file manager.
 
+### Worldbuilding crews
+
+Choose **Worldbuilding Crew** in the crew modal and describe the world you want.
+The recipe uses parallel canon specialists (cosmology, society, history, and
+power/systems), a consistency reviewer, an editor, and then knowledge-graph
+curators. Its principal outputs are `World Bible.md`, curated canon files under
+`Canon/`, and graph tables or QA reports under `Graph/` inside the target world
+folder.
+
+When the workspace already contains a conventional `Knowledge Base/` with an
+`Ontology/` layout, the graph stage instead curates the existing entity,
+relationship, chronology, and bibliography tables without touching generated
+blocks. Enable **Run ontology build/validation when available** only if you want
+the final QA worker to run `Knowledge Base/Tools/build_ontology.py` and
+`validate_ontology.py`; that intentionally enables shell access for the QA
+worker alone.
+
 ### Guidance on model choice
 
-- `qwen3`-family models (incl. fine-tunes that advertise `tools`) use native tool
-  calling — most reliable.
+Recommended models for a 16 GB GPU (measured on an RTX 5060 Ti, all native
+tool-calling, all 100% GPU-resident):
+
+- **`mimo-v2.6:9b`** (~70 tok/s) — best general worker model: fast, agentic,
+  reliable multi-step tool use. Default for single workers and coding crews.
+- **`bonsai-2:27b`** (~42 tok/s) — strongest reasoning that fits in 16 GB
+  (ternary-compressed Qwen3.8-27B). Default for architect/council/editor/
+  continuity crew roles. Experimental compression: verify output quality for
+  long-form creative work before trusting it there.
+- **`gemma4:12b-it-qat`** (~51 tok/s) — best creative/prose quality per GB.
+  Default for writer roles.
+- Older `qwen3:8b` / `gemma3:12b` still work; the crew modal falls back to them
+  (and to custom `ia-*` models) when the newer ones are not installed.
+
+### Story Crew role models
+
+`modelfiles/` contains five role-specialized custom models layered over the
+recommended bases (they share weight blobs, so they cost no extra disk):
+
+| model | base | role |
+|---|---|---|
+| `story-architect` | `bonsai-2:27b` | plotting, outlines, causal structure |
+| `story-writer` | `gemma4:12b-it-qat` | scene-level prose drafts (+ repeat penalty) |
+| `story-council` | `bonsai-2:27b` | strict evidence-based review personas |
+| `story-editor` | `bonsai-2:27b` | directive-driven revision (+ repeat penalty) |
+| `story-continuity` | `bonsai-2:27b` | canon consistency auditing |
+
+Create them with:
+
+```bash
+python modelfiles/create_models.py
+```
+
+The crew modal prefers them automatically per role when present. Two mechanics
+worth knowing:
+
+- **Baked SYSTEM personas reach the model inside Worker Studio.** The manager
+  fetches each model's Modelfile SYSTEM via `/api/show` (cached 60 s) and merges
+  it into the harness system prompt as a `MODEL PERSONA` section — harness
+  operational rules still take precedence for tools and files, the persona
+  governs voice and craft. (Ollama itself would otherwise discard the baked
+  SYSTEM whenever a request carries its own system message, which the agent
+  loop always does — verified behavior.)
+- **Sampling parameters are a per-worker override surface.** The harness always
+  sends `temperature` and `num_ctx`; `top_p`, `top_k`, `min_p`, `repeat_penalty`,
+  `presence_penalty` and `seed` are sent only when set on the worker config
+  (worker modal → "Sampling overrides"; blank = the Modelfile's tuned value
+  applies). The novel crew pins `repeat_penalty: 1.05` on the writer/editor
+  roles regardless of base model — repetition is the observed prose failure
+  mode — while leaving structured-output roles (council/continuity/architect)
+  unpinned, since repetition penalty degrades tables and exact-copy extraction.
+
+Practical notes:
+
+- Only one large model fits in VRAM at a time. Crew steps using different
+  models cost a ~45 s reload at each switch — prefer few distinct models per crew.
 - Models without `tools` capability fall back to a JSON-in-text protocol. It works,
   but smaller/weaker models may struggle; if a worker stalls with "model is not
   using tools", pick another model or rephrase the task.
 - Thinking mode is off by default (faster, less noise in loops); enable per worker
-  for harder reasoning tasks.
+  for harder reasoning tasks. Graded levels `low`/`medium`/`xhigh` are available
+  in the worker and crew modals for qwen3.5-family models (bonsai-2, story-*
+  except writer); boolean-thinking models (mimo) degrade a level to plain on.
 
+
+### Series autopilot
+
+The **+ Series** button creates a continuous story-production driver for an
+existing work. Given a workspace, project and work title it loops:
+
+1. **Arc genesis/overhaul** — before anything else (if the work has no series
+   arc), then again every `arc_every` new chapters: the architect reads the
+   manuscripts and consolidates the emerged canon into `Plan/00 - Series Arc.md`
+   and the series Council packet, re-planning the road to the target chapter.
+2. **Write batches** — chained continuation crews (planner, writer, council,
+   editor, final council per chapter) producing `write_batch` chapters at a
+   time toward the target.
+3. **Interleaved refinement** — never two write batches back-to-back while any
+   finished chapter scores at or below the target. The lowest-scoring chapter
+   gets a refinement crew (analyst, editor, final council, continuity). There
+   is no attempt cap: chapters stay in rotation until they pass or you stop
+   the run. Refinement edits manuscripts in place, so chapters living in volume
+   subfolders like `Chapters/Book One/` are revised where they are, with the
+   prior text archived under `Draft/Revisions/` first.
+
+**Knowledge graph curation** — when the workspace contains the standard
+`Knowledge Base/` ontology, every write and refinement crew ends with a graph
+curator step (after the continuity keeper): entities, evidence-backed
+relationships and chronology rows from the finished manuscripts are curated
+into `Knowledge Base/Ontology` following `Knowledge Base/AGENTS.md`. The
+curator is jailed inside the ontology folder — it cannot touch manuscripts —
+and never gets shell access; instead the harness itself runs
+`build_ontology.py` and `validate_ontology.py` after the crew completes and
+logs the results into the crew console. The curator reads the previous build's
+`extraction-report.md`, so unresolved references get repaired self-healingly
+in later passes. Disable per series with the knowledge-graph checkbox in the
+creation form; crews in workspaces without a complete KB simply skip the step.
+
+Once the target chapter exists, the loop keeps cycling refinement passes until
+every chapter beats the target score, then finishes. Stopping is a first-class
+control with two modes: **stop after current crew** (files stay coherent) or
+**halt now** (fast, may leave a half-written draft). Series runs survive server
+restarts: on boot the driver resumes and interrupted crews continue reusing
+their already-validated steps. Three consecutive crew failures pause the run
+for investigation instead of burning model time in a crash loop.
+
+Every spawned crew appears in the normal crew list with full process logs; the
+series view shows the scheduling decision log, per-chapter Council scores and
+progress toward the target.
 
 ### Workspace file listings
 
@@ -153,10 +272,12 @@ native API directly.
 
 ```bash
 python -m pytest tests/          # unit + API tests (no Ollama needed)
-python e2e_check.py qwen3:8b     # end-to-end: real worker, real model (server must be running)
-python e2e_ask.py qwen3:8b       # end-to-end: ask_user interactive flow
-python e2e_workspace.py qwen3:8b # end-to-end: worker on a user-opened workspace folder
-python e2e_crew.py qwen3:8b      # end-to-end: one-click coordinated worker crew
+python e2e_check.py            # end-to-end: real worker, real model (server must be running)
+python e2e_ask.py              # end-to-end: ask_user interactive flow
+python e2e_workspace.py        # end-to-end: worker on a user-opened workspace folder
+python e2e_crew.py             # end-to-end: one-click coordinated worker crew
+python e2e_worldbuilding.py    # end-to-end: worldbuilding canon + graph outputs
+# all e2e scripts default to mimo-v2.6:9b and accept a model override argument
 ```
 
 Layout:
@@ -168,6 +289,9 @@ worker_ui/
     server.py            FastAPI REST + websocket + static hosting
     worker.py            the agent loop
     manager.py           worker lifecycle + event bus
+    novel_crew.py        novel/story crew template
+    worldbuilding_crew.py worldbuilding crew template
+    recipes.py           recipe catalog and crew construction
     ollama.py            async Ollama client (streaming, tools, thinking)
     permissions.py       workspace jail
     store.py             JSON persistence, no database

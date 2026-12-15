@@ -31,8 +31,93 @@ def normalize_read_key(path: str) -> str:
 EmitCallback = Callable[[Event], Awaitable[None]]
 
 
+COMPACTED_NOTE = "[compacted: earlier tool output removed to stay within the context window — re-read the file with read_file if you need it again]"
+
+
+def estimate_tokens(messages: list[dict[str, Any]]) -> int:
+    """Rough chars/4 estimate over message text content."""
+    total = 0
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str):
+            total += len(content)
+        for piece in msg.get("tool_calls") or []:
+            try:
+                total += len(str(piece.get("function", {}).get("arguments", "")))
+            except Exception:
+                pass
+    return total // 4
+
+
+def compact_transcript(messages: list[dict[str, Any]], budget: int, keep_recent: int = 6) -> list[dict[str, Any]]:
+    """Shrink the transcript under `budget` tokens so Ollama never prunes it.
+
+    Ollama truncates overlong conversations from the front, which can drop the
+    original user turn; qwen3.5-family templates then reject the request with
+    'no user query found in messages' (upstream ollama#17778/#18107). Compacting
+    client-side avoids that: system prompt and initial user message are always
+    preserved, the most recent `keep_recent` messages stay intact, and older
+    tool outputs (the bulk — file reads) are replaced with short placeholders.
+    """
+    if estimate_tokens(messages) <= budget:
+        return messages
+    out = [dict(m) for m in messages]
+
+    def shrink(i: int) -> bool:
+        msg = out[i]
+        content = msg.get("content")
+        if not isinstance(content, str) or len(content) < 400:
+            return False
+        if msg.get("role") == "tool" or content.startswith("[tool result:"):
+            name = msg.get("name") or "tool"
+            msg["content"] = f"[tool result: {name}] {COMPACTED_NOTE}" if msg.get("role") != "tool" else COMPACTED_NOTE
+        elif len(content) > 4000:
+            msg["content"] = content[:1500] + chr(10) + chr(10) + COMPACTED_NOTE + chr(10) + chr(10) + content[-800:]
+        else:
+            return False
+        return True
+
+    # phase 1: compact outside the keep-recent window, oldest first
+    boundary = max(2, len(out) - keep_recent)
+    for i in range(2, boundary):
+        shrink(i)
+        if estimate_tokens(out) <= budget:
+            return out
+    # phase 2: still over budget — the recent window itself is too large;
+    # compact inside it oldest-first, but never the final message
+    for i in range(boundary, len(out) - 1):
+        shrink(i)
+        if estimate_tokens(out) <= budget:
+            return out
+    return out
+
+
+def resolve_think_param(
+    cfg: WorkerConfig,
+    model_capabilities: list[str],
+    thinking_values: list | None = None,
+):
+    """Compute the think parameter sent to Ollama for one chat call.
+
+    Returns None when the model cannot think (caller omits the parameter),
+    a boolean for boolean-thinking models, or a level string such as "low"
+    for models whose /api/show thinking descriptor supports graded values.
+    A configured level implies thinking is on; unsupported levels degrade
+    to boolean True rather than erroring the run.
+    """
+    if "thinking" not in model_capabilities:
+        return None
+    level = (cfg.thinking_level or "").strip().lower()
+    if level:
+        values = thinking_values or []
+        if not values or level in values:
+            return level
+        return True
+    return cfg.thinking
+
+
 def build_system_prompt(
-    cfg: WorkerConfig, tools: list[Tool], text_mode: bool
+    cfg: WorkerConfig, tools: list[Tool], text_mode: bool, model_system: str = ""
 ) -> str:
     parts = [
         f"You are {cfg.name}, an autonomous worker running on the user's local machine.",
@@ -62,6 +147,13 @@ def build_system_prompt(
     if cfg.allow_ask_user:
         parts.append(
             "- If you are truly blocked on a decision only the user can make, use ask_user. Otherwise decide yourself."
+        )
+    if model_system.strip():
+        parts.append(
+            "\n\nMODEL PERSONA — instructions baked into this custom model by its creator. "
+            "Follow them for voice, style, domain behavior and craft standards; the harness rules "
+            "above still govern tool use, file handling and task completion:\n"
+            + model_system.strip()
         )
     if cfg.system_prompt_extra.strip():
         parts.append("\nAdditional instructions from the user:\n" + cfg.system_prompt_extra.strip())
@@ -184,11 +276,15 @@ class Worker:
         emit: EmitCallback,
         workspace: Path,
         model_capabilities: list[str] | None = None,
+        model_system: str = "",
+        thinking_values: list | None = None,
     ):
         self.cfg = cfg
         self.ollama = ollama
         self.emit = emit
         self.workspace = Path(workspace)
+        self.model_system = model_system
+        self.thinking_values = list(thinking_values or [])
         self.jail = WorkspaceJail(
             self.workspace,
             read_roots=[Path(root) for root in self.cfg.read_only_roots],
@@ -260,7 +356,7 @@ class Worker:
         )
         mode = self.resolve_tool_mode()
         text_mode = mode == ToolMode.TEXT
-        system = build_system_prompt(self.cfg, tools, text_mode)
+        system = build_system_prompt(self.cfg, tools, text_mode, self.model_system)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system},
             {"role": "user", "content": f"Begin the task now: {self.cfg.task}"},
@@ -273,12 +369,18 @@ class Worker:
         llm_errors = 0
         finished = False
 
+        if "thinking" not in self.model_capabilities:
+            thinking_state = "unsupported by model"
+        elif self.cfg.thinking_level.strip():
+            thinking_state = f"level {self.cfg.thinking_level.strip().lower()}"
+        else:
+            thinking_state = "enabled" if self.cfg.thinking else "disabled"
         await self.emit(
             Event(
                 worker_id=self.cfg.id,
                 kind="info",
                 text=f"Worker started — model {self.cfg.model}, "
-                f"tool mode: {mode.value}, workspace: {self.workspace}",
+                f"tool mode: {mode.value}, thinking: {thinking_state}, workspace: {self.workspace}",
             )
         )
         await self._emit_status()
@@ -299,9 +401,22 @@ class Worker:
                     )
 
                 self.iteration += 1
-                think_param: bool | None = None
-                if "thinking" in self.model_capabilities:
-                    think_param = self.cfg.thinking
+                think_param = resolve_think_param(self.cfg, self.model_capabilities, self.thinking_values)
+
+                ctx = self.cfg.context_tokens or 8192
+                thinking_active = think_param not in (None, False)
+                budget = max(2000, int(ctx * (0.6 if thinking_active else 0.75)))
+                if estimate_tokens(messages) > budget:
+                    before = estimate_tokens(messages)
+                    messages = compact_transcript(messages, budget)
+                    await self.emit(
+                        Event(
+                            worker_id=self.cfg.id,
+                            kind="info",
+                            text=f"transcript compacted to fit context window (~{before} -> ~{estimate_tokens(messages)} est. tokens)",
+                            iteration=self.iteration,
+                        )
+                    )
 
                 async def stream_cb(field: str, piece: str) -> None:
                     await self.emit(
@@ -323,6 +438,14 @@ class Worker:
                         context_tokens=self.cfg.context_tokens,
                         think=think_param,
                         stream_cb=stream_cb,
+                        sampling={
+                            "top_p": self.cfg.top_p,
+                            "top_k": self.cfg.top_k,
+                            "min_p": self.cfg.min_p,
+                            "repeat_penalty": self.cfg.repeat_penalty,
+                            "presence_penalty": self.cfg.presence_penalty,
+                            "seed": self.cfg.seed,
+                        },
                     )
                     llm_errors = 0
                 except OllamaError as e:
@@ -414,16 +537,27 @@ class Worker:
                         self.status = WorkerStatus.ERROR
                         await self._emit_status()
                         return
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                "You must act with tools, not plain text. Either call a "
-                                "tool to keep working, or call finish(summary) if the "
-                                "task is 100% complete."
-                            ),
-                        }
-                    )
+                    if result.thinking and not (result.content or "").strip():
+                        # thinking-only empty response: the model composed its answer
+                        # inside the reasoning until generation hit the context wall,
+                        # so no content or tool call ever materialized. A generic
+                        # 'use tools' nudge cannot break this loop — the model must
+                        # learn WHY its output vanished and how to act within budget.
+                        nudge = (
+                            "Your last response contained ONLY internal reasoning and no visible "
+                            "action — the reasoning consumed the entire output space, so nothing "
+                            "reached the tools. Rules: keep reasoning under 150 words, never compose "
+                            "document drafts inside your reasoning, and emit the actual tool call "
+                            "IMMEDIATELY. Call write_file/edit_file now with whatever you already "
+                            "know, or read_file if a fact is truly missing."
+                        )
+                    else:
+                        nudge = (
+                            "You must act with tools, not plain text. Either call a "
+                            "tool to keep working, or call finish(summary) if the "
+                            "task is 100% complete."
+                        )
+                    messages.append({"role": "user", "content": nudge})
                     continue
                 stalls = 0
 
@@ -452,8 +586,7 @@ class Worker:
                         ok = False
                     elif name == "read_file":
                         read_key = str(args.get("path", ""))
-                        read_counts[read_key] = read_counts.get(read_key, 0) + 1
-                        if read_counts[read_key] > 2:
+                        if read_counts.get(read_key, 0) >= 2 and normalize_read_key(read_key) in completed_reads:
                             out = (
                                 f"ERROR: you already read {read_key!r}. Do not read the same file again; "
                                 "use the information already in context, write the required deliverables, "
@@ -464,6 +597,7 @@ class Worker:
                             out, ok = await self._execute(tool_by_name, name, args)
                             if ok and not out.startswith("ERROR"):
                                 completed_reads.add(normalize_read_key(read_key))
+                                read_counts[read_key] = read_counts.get(read_key, 0) + 1
                     else:
                         out, ok = await self._execute(tool_by_name, name, args)
                     await self.emit(

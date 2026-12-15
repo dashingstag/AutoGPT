@@ -59,7 +59,22 @@ class WorkerConfig(BaseModel):
     max_iterations: int = 40
     temperature: float = 0.7
     context_tokens: int = 0  # 0 uses the model/runtime default
+    # Optional sampling overrides. None means the parameter is not sent, so the
+    # model's own Modelfile tuning (or runtime default) applies. This is what
+    # lets custom per-role models keep their baked-in sampler settings while
+    # still allowing per-worker tuning from crews or the API.
+    top_p: Optional[float] = None
+    top_k: Optional[int] = None
+    min_p: Optional[float] = None
+    repeat_penalty: Optional[float] = None
+    presence_penalty: Optional[float] = None
+    seed: Optional[int] = None
     thinking: bool = False
+    # Graded thinking effort for models that support it (e.g. qwen3.5-family
+    # values low/medium/xhigh). Empty means the boolean `thinking` toggle rules.
+    # A non-empty level implies thinking is on; if the model only supports
+    # boolean thinking, any level degrades to boolean on.
+    thinking_level: str = ""
     tool_mode: ToolMode = ToolMode.AUTO
     allow_shell: bool = False
     allow_web: bool = False
@@ -89,6 +104,20 @@ class WorkerInfo(BaseModel):
     result_summary: str = ""
     error: str = ""
     pending_question: str = ""
+
+
+class WorkerRunState(BaseModel):
+    """Last known run state for a worker, persisted independently of its config."""
+
+    worker_id: str
+    status: WorkerStatus = WorkerStatus.IDLE
+    iteration: int = 0
+    started_at: Optional[float] = None
+    ended_at: Optional[float] = None
+    result_summary: str = ""
+    error: str = ""
+    pending_question: str = ""
+    updated_at: float = Field(default_factory=now)
 
 
 class CrewStatus(str, Enum):
@@ -132,6 +161,8 @@ class CrewStepInfo(BaseModel):
     worker_name: str = ""
     status: WorkerStatus = WorkerStatus.IDLE
     iteration: int = 0
+    started_at: Optional[float] = None
+    ended_at: Optional[float] = None
     error: str = ""
     result_summary: str = ""
     deliverables: list[Deliverable] = Field(default_factory=list)
